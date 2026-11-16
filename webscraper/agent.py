@@ -627,6 +627,16 @@ class CrmCloud:
             return None
         return d if isinstance(d, dict) and "allowed" in d else None
 
+    def wa_logout(self, number: str) -> dict | None:
+        """W216 (CRM T1580): WhatsApp logged NUMBER out here -> RPC `wa_number_logout` rests it on every
+        machine. Any failure -> None (the number still rests on this machine)."""
+        try:
+            r = self.c.post(self.url, json=crm_payload("wa_logout", number=number),
+                            timeout=httpx.Timeout(15.0, connect=8.0))
+            return r.json() if r.status_code < 400 else None
+        except (httpx.HTTPError, ValueError):
+            return None
+
     def set_wa(self, jid: int, updates: list[dict]) -> None:
         self._post(crm_payload("set_wa", job_id=jid, updates=updates)).raise_for_status()
 
@@ -1519,7 +1529,7 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
     cloud = CrmCloud(base, token) if kind == "crm" else Cloud(base, token)
     if isinstance(cloud, CrmCloud):
         from webscraper import wa_budget as _wb                   # W215: per-number budget via the CRM
-        _wb.set_remote(cloud.wa_budget)
+        _wb.set_remote(cloud.wa_budget, cloud.wa_logout)          # W216: + logout rest
     # W142 (CRM T1020): the Mac stopped heartbeating at 15:11 with the process still alive, so
     # launchd never restarted it and every CRM command sat at "requested". A daemon thread
     # watches the loop's own clock and exits non-zero (the supervisor relaunches) when it goes
@@ -2364,7 +2374,9 @@ _CONFIG_REFRESH_PREFIXES = (# W212: AI research keys / order / models — a key 
                             # so turning it on left a re-verify of unknown numbers finishing with 0 checks
                             "WA_REVERIFY_UNKNOWN",
                             # W215 (CRM T1557): per-number cap / cooldown / numbers list
-                            "WA_NUMBER_")
+                            "WA_NUMBER_",
+                            # W216 (CRM T1580): long pauses + passive chat browsing
+                            "WA_LONG_PAUSE", "WA_IDLE_ACTIVITY")
 
 #: W186: the lane-pause knob alone is re-read this often (the CRM switch should bite within ~1 min;
 #: the other knobs keep the 5-min cadence).

@@ -190,6 +190,12 @@ def _reprobe_flagged(lane: "Lane", store: Store) -> bool:
         dis = list(getattr(store, "unproven_disabled_wa_accounts", lambda: [])() or [])
     except Exception:                                             # noqa: BLE001
         dis = []
+    try:                                                          # W216: no auto re-probe while a number rests
+        from webscraper import wa_budget as _wb
+        names = [n for n in names if not _wb.BUDGET.resting_until(str(n))]
+        dis = [n for n in dis if not _wb.BUDGET.resting_until(str(n))]
+    except Exception:                                             # noqa: BLE001
+        pass
     if not names and not dis:
         return False
     wa_verify = None

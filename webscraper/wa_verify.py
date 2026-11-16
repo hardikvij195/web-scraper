@@ -1226,7 +1226,13 @@ def delete_account(name: str, *, busy: bool = False) -> tuple[bool, str]:
 
 def _disable_account(store, name: str, kind: str, detail: str = "") -> None:
     """W185: `disabled=1` + a one-time drop event; a store without the W185 helper (test doubles)
-    gets the plain flag."""
+    gets the plain flag.
+    W216 (CRM T1580): a logout is WhatsApp's ban warning — the number rests on every machine."""
+    if kind == "logged_out":
+        try:
+            _wb.BUDGET.report_logout(name)
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("[%s] logout rest not recorded: %s", name, e)
     if hasattr(store, "disable_wa_account"):
         store.disable_wa_account(name, kind, detail)
     else:
@@ -1246,6 +1252,12 @@ def login(name: str, *, busy: bool = False) -> bool:
     within the boot window is treated as broken — and nothing linked ever looks like
     that.
     """
+    if _wb.is_blocked(name):                                      # W216: banned number, never relinked
+        log.error("wa_login %r: this number is on the WhatsApp blocklist (banned) — not opening a login", name)
+        return False
+    if _wb.BUDGET.resting_until(name):
+        log.warning("wa_login %r: %s — logging in anyway because it was asked for by hand", name,
+                    _wb.BUDGET.reason_text(name))
     if _wa_off():                                                 # W184: a hand-run relink still works
         log.warning("wa_login %r: WhatsApp is switched off on this machine (wa_off, W184) — opening the "
                     "login window anyway; no job uses WhatsApp here until wa_off is cleared", name)
@@ -1776,9 +1788,7 @@ def verify_places(
                     store.log(job_id, "whatsapp", f"{name}: per-number cooldown over — checks resume (W215)", "info")
                 if not _ok:
                     if _ev == "start":
-                        msg = (f"{name}: {_wb.number_cap()} checks reached on this number — cooling down until "
-                               f"{_wb.fmt_until(_until)} ({int(_wb.cooldown_sec() / 60)} min), other numbers "
-                               "carry on (W215)")
+                        msg = f"{name}: {_wb.BUDGET.reason_text(name, _until)} — other numbers carry on (W216)"
                         log.warning("[%s] %s", name, msg)
                         if job_id is not None:
                             store.log(job_id, "whatsapp", msg, "warn")
@@ -2035,6 +2045,11 @@ def verify_places(
                 batch_i[0] = 0
             lo, hi = wa_delay_range()
             time.sleep(random.uniform(lo, hi))
+            # W216 (CRM T1580): long random pauses + passive chat browsing per session
+            _pz = _wb.PACER.after_check(name, page, should_stop, n=_conc if last_inapp[0] and _conc > 1 else 1)
+            if _pz and job_id is not None:
+                store.log(job_id, "whatsapp", f"{name}: {'long pause' if _pz == 'pause' else 'browsed chats'} "
+                          "(human-like pacing, W216)", "info")
         else:
             pos[0] = 0                           # W195: ran dry — nothing to hand back
         if feed is not None and pos[0] > 0:

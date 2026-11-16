@@ -177,6 +177,13 @@ def _wa_session() -> dict:
     linked = [a for a in live if seen.get(a, ("", ""))[0] == "logged_in" and a not in relink and a not in stuck
               and a not in disabled and not _off]
     detail = "WhatsApp accounts — " + ("; ".join(_label(a) for a in live) if live else "none")
+    try:                                                          # W216: why a number is out of the rotation
+        from webscraper import wa_budget as _wb
+        _out = _wb.BUDGET.status_lines(live)
+        if _out:
+            detail += " | number limits — " + "; ".join(_out)
+    except Exception:                                             # noqa: BLE001
+        pass
     # Only a profile we have SEEN logged in counts as ok; unchecked stays a warning
     # rather than a green tick, because "we never looked" is not "it works".
     c = _check(bool(linked), detail,
