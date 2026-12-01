@@ -1032,5 +1032,39 @@ if (!SESSION) {
 }
 refresh();
 </script>
+<!-- T1701: show/hide password eye icon on every password field -->
+<style>.pw-eye-wrap{position:relative;display:block}.pw-eye-wrap>input{padding-right:2.5rem!important;width:100%;box-sizing:border-box}.pw-eye-btn{position:absolute;right:.5rem;top:50%;transform:translateY(-50%);background:none!important;border:0!important;padding:4px!important;margin:0!important;min-width:0!important;width:auto!important;height:auto!important;box-shadow:none!important;cursor:pointer;color:inherit;opacity:.6;display:flex;align-items:center;line-height:0}.pw-eye-btn:hover{opacity:1}</style>
+<script>
+(function () {
+  var A = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+  var EYE = A + '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  var OFF = A + '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
+  function add(i) {
+    if (i.dataset.pwEye || !i.parentNode) return;
+    // the page already has its own toggle next to this field
+    var own = [].some.call(i.parentNode.querySelectorAll("button"), function (x) { return /pass|pw|eye|reveal|toggle/i.test(x.id + " " + x.className + " " + (x.getAttribute("aria-label") || "")); });
+    if (own) { i.dataset.pwEye = "own"; return; }
+    i.dataset.pwEye = '1';
+    var w = document.createElement('span'); w.className = 'pw-eye-wrap';
+    if (/flex|grid/.test(getComputedStyle(i.parentNode).display)) w.style.flex = '1';
+    i.parentNode.insertBefore(w, i); w.appendChild(i);
+    var b = document.createElement('button'); b.type = 'button'; b.className = 'pw-eye-btn'; b.tabIndex = -1;
+    b.setAttribute('aria-label', 'Show password'); b.title = 'Show password'; b.innerHTML = EYE;
+    b.addEventListener('click', function (e) {
+      e.preventDefault(); var show = i.type === 'password'; i.type = show ? 'text' : 'password';
+      b.innerHTML = show ? OFF : EYE; b.title = show ? 'Hide password' : 'Show password'; b.setAttribute('aria-label', b.title);
+    });
+    w.appendChild(b);
+  }
+  function scan(root) { if (root.querySelectorAll) root.querySelectorAll('input[type="password"]').forEach(add); }
+  function start() {
+    scan(document);
+    new MutationObserver(function (ms) {
+      ms.forEach(function (m) { m.addedNodes.forEach(function (n) { if (n.nodeType !== 1) return; if (n.matches && n.matches('input[type="password"]')) add(n); else scan(n); }); });
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+</script>
 </body>
 </html>
