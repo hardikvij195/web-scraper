@@ -139,6 +139,13 @@ on the same `target_agent`) → the parked loop runs the deferred update and res
 `running`, no `alive` block) — re-queue those; the CRM auto-heal picks them up anyway after 30 min.
 W137 todo: drain mode (stop claiming while an update is parked) and resume parked jobs after a restart.
 
+## Machine roles (CRM T1761, owner 2026-12-03)
+
+Every machine (PC, MAC, ASUS, DELL, MI) = Maps + Websites only. WhatsApp is off everywhere: CRM `lead_gen_settings`
+`wa_off` = 1 and `wa_off__<device>` = 1 (`WA_OFF`, W184, refreshed live within 300 s), no WhatsApp Web account is kept on any
+machine (`wa_delete` per account), and the CRM forces `do_wa_verify = false` on every job and creates no WhatsApp follow-up
+(details: `hvt-ai-crm-live/docs/modules.md`). Back on = both keys to 0 + `wa_login` per account.
+
 ## Stage slots (W122 / W135 / W136 / W144)
 
 W144: there is NO job cap. The Worker starts a queued job when the lane it needs FIRST (`job_next_lane`:
