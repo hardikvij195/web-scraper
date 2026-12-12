@@ -570,6 +570,19 @@ class CrmCloud:
         d = r.json()
         return d if isinstance(d, dict) else {}
 
+    def map_cells(self, op: str, **kw) -> dict | None:
+        """W218 (CRM T1816): the Maps grid ledger + job squares (`map_cells` action, ops status / record /
+        seed / claim / complete / take_cards / help). None on any failure or an Edge Function without the
+        action — the caller then runs the old local plan."""
+        try:
+            r = self._post(crm_payload("map_cells", op=op, **kw))
+            if r.status_code >= 400:
+                return None
+            d = r.json()
+            return d if isinstance(d, dict) else None
+        except (httpx.HTTPError, ValueError):
+            return None
+
     def known_keys(self, country: str | None) -> set[str]:
         """W118 (CRM T765): place keys ANY machine has already sent the CRM, optionally
         narrowed to one job's country (a UK job does not download Australian keys). Merged
@@ -1568,6 +1581,8 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
     # W118 (CRM T765): CrmCloud has known_keys(); the SaaS Cloud does not — getattr leaves
     # the fetcher None there, so a 'saas' agent behaves exactly as before.
     srv.worker.known_keys_fetcher = getattr(cloud, "known_keys", None)
+    from webscraper import ledger as _ledger                      # W218 (CRM T1816): Maps grid ledger
+    _ledger.CLOUD_CALL = getattr(cloud, "map_cells", None)
     if isinstance(cloud, CrmCloud):                    # W122
         cloud.capacity_fn = srv.worker.capacity
     if not srv.worker.is_alive():
@@ -3741,6 +3756,45 @@ def _claims_held() -> bool:
     return _DEFERRED_CMD[0] is not None
 
 
+#: W218 (CRM T1816): one shard-helper thread at a time on this machine.
+_SHARD_HELPER: list = [None]
+
+
+def _maybe_shard_help(cloud) -> None:
+    """W218 (C): with `MAP_SHARD_HELP` on (CRM `map_shard_help`, default OFF until watched on one machine)
+    and this machine's Maps tab free, search squares of another machine's big job on a side thread with
+    its own Store file + Chrome profile. Never raises."""
+    try:
+        if (os.getenv("MAP_SHARD_HELP") or "0").strip().lower() in ("", "0", "false", "off"):
+            return
+        t = _SHARD_HELPER[0]
+        if t is not None and t.is_alive():
+            return
+        cap = getattr(cloud, "capacity_fn", None)
+        c = cap() if callable(cap) else None
+        if not (isinstance(c, dict) and c.get("maps_free")):
+            return
+        from webscraper import ledger
+        from webscraper.config import settings as _st
+        data = _st.profile_dir.parent
+
+        def run() -> None:
+            try:
+                out = ledger.run_shard_helper(call=cloud.map_cells, device=DEVICE_NAME,
+                                              store_path=data / "shard-helper.db",
+                                              profile_dir=data / "browser-profile-shard",
+                                              known_keys_fetcher=getattr(cloud, "known_keys", None))
+                if out:
+                    log.info("shard helper finished: %s", out)
+            except Exception:                                     # noqa: BLE001
+                log.warning("shard helper failed", exc_info=True)
+        th = threading.Thread(target=run, name="maps-shard-helper", daemon=True)
+        _SHARD_HELPER[0] = th
+        th.start()
+    except Exception:                                             # noqa: BLE001
+        log.debug("shard help check failed", exc_info=True)
+
+
 def _tick(cloud: "Cloud | CrmCloud", store: Store, kind: str = "saas",
           synced_upto: dict[int, int] | None = None) -> None:
     mirrored = {r["cloud_id"] for r in store.conn.execute(
@@ -3754,6 +3808,8 @@ def _tick(cloud: "Cloud | CrmCloud", store: Store, kind: str = "saas",
     offered = cloud.jobs() if (kind != "crm" or _jobs_due()) else []   # T1348-b: x-lf-next-poll
     if offered:
         _IDLE_WD["offer"] = time.monotonic()                          # W201
+    elif kind == "crm" and not held:
+        _maybe_shard_help(cloud)                                      # W218: idle Maps tab helps a big job
     for cj in offered:
         # On-demand WhatsApp re-verify: no scrape/enrich — fetch the job's existing
         # results, check each number, write wa_verified back. CRM-only. Checked BEFORE

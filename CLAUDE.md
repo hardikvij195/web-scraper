@@ -93,6 +93,7 @@ data/           gitignored: leads.db, browser profiles, exports
 | `ENRICH_CF_CLICK` | `1` | click Turnstile (user directive: on) |
 | `ENRICH_BROWSER_CAMOUFOX` | `0` | Camoufox last tier |
 | `ENRICH_BROWSER_IDLE_SEC` | `300` | close idle fallback Chrome (W120, `browser_fetch.py`) |
+| `MAP_GRID` / `MAP_CELL_FRESH_DAYS` / `MAP_EMPTY_PRUNE` / `MAP_KW_NOVELTY_WINDOW` / `_MIN_PCT` / `MAP_STOP_AFTER_EMPTY_CELLS` / `MAP_LOW_DENSITY_FOUND` / `MAP_SHARD_MIN_SEARCHES` / `_BATCH` / `_LEASE_MIN` / `MAP_SHARD_HELP` | `1` / `30` / `1` / `8` / `2` / `12` / `5` / `200` / `3` / `30` / `0` | W218 (CRM T1816): circles > 16 km snap to the global grid (`grid.py`); CRM ledger `lead_gen_map_cells` skips squares searched within N days on unique_new jobs; empty-square / keyword-novelty / early-stop pruning; job squares sharded via `lead_gen_job_cells`; `MAP_SHARD_HELP=1` lets an idle Maps tab help another machine's job. Details `imp_files/T1816_MAPS_GRID.md` |
 | `MAPS_RELAUNCH_EVERY_PLACES` / `_TILES` | `40` / `20` | planned Maps context relaunch (W120); 0 = off |
 | `WA_RELAUNCH__<DEVICE>` / `MAPS_RELAUNCH__<DEVICE>` / `ENRICH_IDLE__<DEVICE>` | — | T793: per-machine overrides of the three knobs above, pushed from the CRM and refreshed live |
 | `MAX_INFLIGHT_JOBS` | `8` | W144: CRASH GUARD only (clamp 1..12) — never a scheduling knob. Jobs start per LANE: Maps = 1 tab, enrichment = `enrich_slots()`, WhatsApp = `wa_slots()` + a usable account (`server.may_start_job` / `job_next_lane`) |

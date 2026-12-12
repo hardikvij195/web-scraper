@@ -756,6 +756,29 @@ def step_key(qy: str, c, tk: float | None, band: int) -> str:
     return f"{band}|{cc}|{float(tk or 0):.3f}|{qy}"
 
 
+def make_grid_run(cstore: Store, job_id: int, center: tuple[float, float], radius_km: float, tile_km: float,
+                  queries: list[str], known_keys: set[str] | None, emit: Callable[[str, dict], None]):
+    """W218 (CRM T1816): a GridRun for a big circle, or None (small circle / MAP_GRID=0 / any error).
+    The CRM half (ledger + shards) is used only when the agent registered `ledger.CLOUD_CALL` and the
+    local job mirrors a cloud job; otherwise the grid still snaps + prunes inside the job."""
+    try:
+        from webscraper import ledger
+        if radius_km <= COARSE_FIRST_MAX_KM or not ledger.settings_snapshot()["grid"]:
+            return None
+        cloud_id = None
+        try:
+            row = cstore.get_job(job_id)
+            cloud_id = int(row["cloud_id"]) if row is not None and row["cloud_id"] else None
+        except Exception:                                         # noqa: BLE001
+            cloud_id = None
+        return ledger.GridRun(ctr=center, radius_km=radius_km, tile_km=tile_km, queries=queries,
+                              call=ledger.CLOUD_CALL, job_id=cloud_id, device=_device_upper(),
+                              unique_new=known_keys is not None, emit=emit)
+    except Exception:                                             # noqa: BLE001 - never block a job on the grid
+        log.warning("grid plan failed — old tiling", exc_info=True)
+        return None
+
+
 def _card_from_link(r: dict) -> FeedCard:
     return FeedCard(href=r["href"], name=r.get("name"), rating=r.get("rating"),
                     reviews_count=r.get("reviews"), lat=r.get("lat"), lng=r.get("lng"))
@@ -803,7 +826,8 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                    center: tuple[float, float] | None, known_keys: set[str] | None,
                    collect_until: float | None, collect_target: int | None,
                    stop_ev: threading.Event, pause_ev: threading.Event, result: dict,
-                   geo: "GeoHit | None" = None, profile_slot: int = 1) -> None:
+                   geo: "GeoHit | None" = None, profile_slot: int = 1, grid_run=None,
+                   profile_dir: Path | None = None) -> None:
     """COLLECTOR thread (W26): the tile × keyword loop, persisting every tile's cards to
     `job_links` + a stub `places` row the moment they are seen, so the opener (and, through
     it, the CRM) can start on them while the next tile is still loading.
@@ -819,6 +843,7 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
     budget_hit = False
     cap_logged = {"v": False}
     crashes: PageCrashes | None = None                            # W180
+    grun = grid_run                                               # W218 (T1816): grid ledger / shards
 
     def budget_left() -> int:
         """W147 (CRM T1027): `max_places` is a JOB-WIDE cap on unique places saved (all keywords,
@@ -846,7 +871,7 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
 
     try:
         with sync_playwright() as pw:
-            pdir = collector_profile_dir(profile_slot)                # W217
+            pdir = profile_dir or collector_profile_dir(profile_slot)  # W217; W218: a shard helper has its own profile
             kw = _launch_kwargs(pdir, headless)
             rl = Relauncher(lambda: _open_context(pw, kw), profile_dir=pdir,
                             on_restart=lambda where, n: emit("browser_restart", {"where": where, "attempt": n}))
@@ -908,7 +933,15 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                     # keywords return far fewer than Maps' ~110-result cap over 10 km, so one search IS the
                     # full answer, and only a keyword whose feed came back full gets the quadtree treatment.
                     centers, tile_km = initial_tiles(center, float(radius_km))
-                    emit("tiles", {"count": len(centers)})
+                    # W218 (CRM T1816): a big circle is snapped to the global grid; the ledger skips
+                    # squares already searched, orders squares density-first and may shard the job.
+                    if grun is None:
+                        grun = make_grid_run(cstore, job_id, center, float(radius_km), tile_km, queries,
+                                             known_keys, emit)
+                    if grun is not None:
+                        centers = grun.plan()
+                        tile_km = grun.tk
+                    emit("tiles", {"count": len(centers) or (len(grun.cells) if grun else 0)})
                 else:
                     centers = [center]
                     tile_km = float(radius_km or 0)
@@ -920,7 +953,7 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                 bands = keyword_bands(queries)
                 steps: list[tuple] = plan_steps(bands, centers, tile_km)
                 done_steps = cstore.collect_steps_done(job_id)
-                if done_steps and all(step_key(*st) in done_steps for st in steps):
+                if done_steps and steps and all(step_key(*st) in done_steps for st in steps):
                     cstore.clear_collect_steps(job_id)            # all searched before: a fresh pass
                     done_steps = set()
                 top_left = {c0: sum(1 for qy0 in bands[0] if step_key(qy0, c0, tile_km, 0) not in done_steps)
@@ -946,12 +979,38 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                 # they can be re-queued once at the end of their band instead of just vanishing.
                 band_failed: dict[int, list[tuple]] = {}
                 requeued: set[str] = set()
-                while s_i < len(steps):
+                def take_cards(rows: list[dict]) -> None:
+                    """W218: cards a shard helper found on its squares -> this job's links."""
+                    fresh_h: list[FeedCard] = []
+                    for r in rows:
+                        cd = _card_from_link(r)
+                        if cd.key in merged or (known_keys and cd.key in known_keys):
+                            continue
+                        if center and radius_km and cd.lat is not None and \
+                                haversine_km(center[0], center[1], cd.lat, cd.lng) > radius_km:
+                            continue
+                        merged.add(cd.key)
+                        fresh_h.append(cd)
+                    if fresh_h and _persist_tile(cstore, job_id, fresh_h, country, f"shard-cards|{time.time():.0f}",
+                                                 s_i, len(steps), emit):
+                        emit("shard_cards", {"added": len(fresh_h), "total": len(merged)})
+
+                while s_i < len(steps) or (grun is not None and grun.refill_into(
+                        steps, bands, on_cards=take_cards, stop=stop_ev.is_set)):
                     s_i += 1
                     qy, c, tk, band = steps[s_i - 1]
                     key = step_key(qy, c, tk, band)
                     if key in done_steps:
                         continue                                  # W112: searched in an earlier run
+                    if grun is not None:
+                        why, extra = grun.skip(qy, c, tk, band)
+                        if why:
+                            last_c = s_i == len(steps) or steps[s_i][1] != c
+                            steps.extend(st for st in extra if (st[1], st[3]) not in kid_seen)
+                            kid_seen.update((st[1], st[3]) for st in extra)
+                            if last_c and grun.cell_done(c, steps[s_i:]):
+                                break
+                            continue
                     tile_zoom = zoom_for_radius_km(tk) if tiling else zoom
                     if cap_reached(steps[s_i - 1:]):      # before the stop check: the opener sets stop_ev at the cap
                         break
@@ -1094,6 +1153,8 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                     emit("tile", {"tile": s_i, "tiles": len(steps),
                                   "added": len(fresh) if persisted else 0, "total": len(merged)})
                     emit("links", {"count": len(merged), "tile": s_i, "tiles": len(steps)})
+                    if grun is not None:
+                        grun.after_search(qy, c, cards, fresh if persisted else [], len(cards) >= SPLIT_AT)
                     if persisted:
                         # W112: remember this step (a re-run carries on after it) and report coverage.
                         done_steps.add(key)
@@ -1116,9 +1177,17 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                             half = tk / 2.0
                             off = tk * 0.4                                   # children cover the parent's 1.6×tile square
                             kids = []
-                            for dx, dy in ((-off, -off), (-off, off), (off, -off), (off, off)):
-                                kc = (c[0] + dy / 111.0, c[1] + dx / (111.0 * max(0.2, _m.cos(_m.radians(c[0])))))
-                                if haversine_km(center[0], center[1], kc[0], kc[1]) > float(radius_km) + half:
+                            if grun is not None:                             # W218: the grid square's 4 quarters
+                                offs = [(None, st[1]) for st in grun.kids(c, tk, band, sat[:1])]
+                            else:
+                                offs = [((dx, dy), None) for dx, dy in ((-off, -off), (-off, off), (off, -off), (off, off))]
+                            for dxy, gkc in offs:
+                                if gkc is not None:
+                                    kc = gkc
+                                else:
+                                    dx, dy = dxy
+                                    kc = (c[0] + dy / 111.0, c[1] + dx / (111.0 * max(0.2, _m.cos(_m.radians(c[0])))))
+                                if gkc is None and haversine_km(center[0], center[1], kc[0], kc[1]) > float(radius_km) + half:
                                     continue
                                 if (kc, band) in kid_seen:
                                     continue
@@ -1130,12 +1199,16 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                                 emit("tiles", {"count": len(tiles_seen)})
                                 emit("tile_split", {"tile": s_i, "hits": tile_hits[c], "from_km": round(tk, 2),
                                                     "to_km": round(half, 2), "children": len(kids), "tiles": len(tiles_seen)})
+                        if grun is not None and last_for_tile and grun.cell_done(c, steps[s_i:]):
+                            break                                    # W218: early stop, the rest is deferred
                     if len(steps) > 1:
                         time.sleep(random.uniform(1.5, 3.5))
                 else:
                     cap_reached([])                       # the last step may have filled the cap
             finally:
                 rl.close()
+                if grun is not None:
+                    grun.close()
     except Exception as e:                                        # noqa: BLE001 — reported, then re-raised by the caller
         result["error"] = e
         emit("collect_failed", {"error": f"{type(e).__name__}: {str(e)[:200]}"})
