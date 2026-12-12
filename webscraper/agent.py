@@ -2236,6 +2236,26 @@ def _do_update(cloud: "CrmCloud", cmd_id: int | None) -> tuple[bool, str | None]
     if repair_failed:
         return False, result                      # `result` is already the reason
     if pull.returncode != 0:
+        # W219 (CRM T1814, MI 2026-12-12 19:22): "fatal: Cannot fast-forward to multiple branches" (a
+        # broken branch.main.merge in .git/config) left MI on 2.9.7 while the roll waited. Same cure as
+        # the W49 repair: hard check-out origin/main and re-point the upstream. data/ and .env are
+        # gitignored, so nothing local is lost.
+        log.warning("%s: git pull failed (%s) - resetting the checkout to origin/main", tag,
+                    (pull.stderr or pull.stdout).strip().splitlines()[-1][:160] if (pull.stderr or pull.stdout).strip() else "?")
+        steps = (["git", "config", "--unset-all", "branch.main.merge"],
+                 ["git", "fetch", "-q", "origin", "main"],
+                 ["git", "checkout", "-f", "-B", "main", "origin/main"],
+                 ["git", "branch", "--set-upstream-to=origin/main", "main"])
+        last = None
+        for step in steps:
+            last = subprocess.run(step, cwd=ROOT, capture_output=True, text=True, timeout=300)
+            if last.returncode != 0 and step[1] not in ("config", "branch"):
+                break
+        else:
+            last = None
+        if last is None:
+            pull = subprocess.CompletedProcess(pull.args, 0, stdout="reset to origin/main", stderr="")
+    if pull.returncode != 0:
         result = f"git pull failed: {(pull.stderr or pull.stdout).strip()[:200]}"
         # W48: say it in the CRM log too - the dialog used to spin with nothing to read.
         log.error("%s: %s", tag, result)
