@@ -395,6 +395,46 @@ def max_inflight_jobs() -> int:
     return min(configured, ram_inflight_cap(total))
 
 
+#: W217 (CRM T1814): headroom a 2nd+ concurrent Maps job needs, read fresh at every decision —
+#: RAM: at least MAPS_HEADROOM_FREE_MB available OR used below MAPS_HEADROOM_USED_PCT; AND CPU below
+#: MAPS_HEADROOM_CPU_PCT. Unknown readings = no headroom (one Maps job, exactly as before W217).
+MAPS_HEADROOM_FREE_MB = float(os.getenv("MAPS_HEADROOM_FREE_MB", "3072") or 3072)
+MAPS_HEADROOM_USED_PCT = float(os.getenv("MAPS_HEADROOM_USED_PCT", "75") or 75)
+MAPS_HEADROOM_CPU_PCT = float(os.getenv("MAPS_HEADROOM_CPU_PCT", "75") or 75)
+
+
+def maps_headroom(mem: dict | None, cpu_pct: float | None) -> bool:
+    """W217, pure: may this machine take ANOTHER Maps job on top of the ones running?"""
+    if not mem or cpu_pct is None:
+        return False
+    avail, used = mem.get("available_mb"), mem.get("used_pct")
+    ram_ok = ((avail is not None and float(avail) >= MAPS_HEADROOM_FREE_MB)
+              or (used is not None and float(used) < MAPS_HEADROOM_USED_PCT))
+    return bool(ram_ok) and float(cpu_pct) < MAPS_HEADROOM_CPU_PCT
+
+
+def _cpu_now() -> float | None:
+    """Latest machine CPU % without blocking (sysload's cached snapshot, refreshed off-thread)."""
+    try:
+        from webscraper import sysload
+        snap = sysload.snapshot(wait=False)
+        v = (snap or {}).get("cpu_pct")
+        return None if v is None else float(v)
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+def maps_cap_now(busy: int) -> int:
+    """W217: the discovery lane's cap right now — `lanes.maps_slots()` when the machine has headroom,
+    else 1 (busy jobs above it keep running; no new Maps job starts until headroom returns)."""
+    n = lanes_mod.maps_slots()
+    if n <= 1:
+        return 1
+    if maps_headroom(last_memory(), _cpu_now()):
+        return n
+    return 1
+
+
 #: W151: ~1.6 GB of RAM per in-flight job (a Chrome tab or two + the enrichment fetchers).
 RAM_MB_PER_JOB = 1600.0
 
@@ -612,8 +652,9 @@ class Worker(threading.Thread):
         #: job_id -> its Thread. Only this thread (the scheduler loop) ever touches this,
         #: so it needs no lock.
         self._threads: dict[int, threading.Thread] = {}
-        #: The job whose discovery slot is in use, or None when free. Guarded by `_lock`.
-        self._disc_job: int | None = None
+        #: W217: job_id -> Maps profile slot (1..maps_slots()) for every job holding a discovery
+        #: slot. Guarded by `_lock`. `_disc_job` (pre-W217, one job) is a compat property over it.
+        self._disc_jobs: dict[int, int] = {}
         #: W144: job_id -> the lane it was started FOR (`job_next_lane` at start time). Counted
         #: as a promised slot on that lane's gate until `_run_job` has built the Pipeline (its
         #: lanes then sit on the gates themselves). Guarded by `_lock`.
@@ -634,13 +675,37 @@ class Worker(threading.Thread):
         #: (no such method) both leave this `None`, so `unique_new` falls back to local-only.
         self.known_keys_fetcher: Callable[[str | None], set[str]] | None = None
 
+    @property
+    def _disc_job(self) -> int | None:
+        """Pre-W217 view (tests poke it): the oldest job holding a Maps slot, or None."""
+        return min(self._disc_jobs) if self._disc_jobs else None
+
+    @_disc_job.setter
+    def _disc_job(self, value: int | None) -> None:
+        if value is None:
+            self._disc_jobs.clear()
+        else:
+            self._disc_jobs = {int(value): 1}
+
+    def _free_maps_slot(self) -> int:
+        """Lowest Maps profile slot no discovery job holds. Caller holds `_lock`."""
+        used = set(self._disc_jobs.values())
+        n = 1
+        while n in used:
+            n += 1
+        return n
+
+    def maps_slot_of(self, job_id: int) -> int:
+        with self._lock:
+            return self._disc_jobs.get(int(job_id), 1)
+
     # -- status, read by agent.py and the API (unchanged shape: agent.py reads
     # `srv.worker.current_job` in many places and must keep working as before) -----------
     @property
     def current_job(self) -> int | None:
         with self._lock:
-            if self._disc_job is not None:
-                return self._disc_job
+            if self._disc_jobs:
+                return min(self._disc_jobs)
             return min(self._inflight) if self._inflight else None
 
     @current_job.setter
@@ -671,16 +736,16 @@ class Worker(threading.Thread):
 
     def _lane_busy(self, lane: str) -> int:
         """In-flight jobs whose `lane` is active or queued on its StageGate (holders + queue),
-        plus promised starts. `discovery` = the Maps tab (0/1)."""
+        plus promised starts. `discovery` = jobs holding a Maps slot (W217: 0..maps_slots())."""
         with self._lock:
             if lane == LANE_DISCOVERY:
-                return 1 if self._disc_job is not None else 0
+                return len(self._disc_jobs)
             gate = lanes_mod.STAGE_GATES.get(lane)
             return (gate.busy() if gate is not None else 0) + self._promised(lane)
 
     def _lane_cap(self, lane: str) -> int:
         if lane == LANE_DISCOVERY:
-            return 1
+            return maps_cap_now(self._lane_busy(LANE_DISCOVERY))           # W217
         return lanes_mod.enrich_slots() if lane == LANE_ENRICHMENT else lanes_mod.wa_slots()
 
     def _lane_claimed(self, store: Store, lane: str) -> bool:
@@ -738,7 +803,7 @@ class Worker(threading.Thread):
         W165: for Maps the holder is the Worker's `_disc_job`."""
         if lane == LANE_DISCOVERY:
             with self._lock:
-                ids = [self._disc_job] if self._disc_job is not None else []
+                ids = sorted(self._disc_jobs)
         else:
             gate = lanes_mod.STAGE_GATES.get(lane)
             ids = gate.holder_ids() if gate is not None else []
@@ -880,8 +945,11 @@ class Worker(threading.Thread):
             ok = (not blocked) and inflight < guard
             # W149: the Maps flag allows the one overflow slot `may_start_job` grants a discovery
             # job (inflight <= guard), so the CRM still offers discovery work at the guard.
-            maps_free = ((not blocked) and inflight <= guard
-                         and busy[LANE_DISCOVERY] == 0 and pending_by[LANE_DISCOVERY] == 0)
+            # W217: up to cap[discovery] Maps jobs (headroom-gated); a 2nd+ one never uses the W149
+            # overflow slot — it must fit under the guard.
+            d_taken = busy[LANE_DISCOVERY] + pending_by[LANE_DISCOVERY]
+            maps_free = ((not blocked) and d_taken < cap[LANE_DISCOVERY]
+                         and (inflight <= guard if d_taken == 0 else inflight < guard))
             enrich_free = ok and not enr_claimed and cap[LANE_ENRICHMENT] - busy[LANE_ENRICHMENT] - pending_by[LANE_ENRICHMENT] > 0   # W167
             wa_free = (ok and account and not wa_claimed                                 # W164
                        and cap[LANE_WHATSAPP] - busy[LANE_WHATSAPP] - pending_by[LANE_WHATSAPP] > 0)
@@ -891,13 +959,14 @@ class Worker(threading.Thread):
             enrich_free = enrich_free and LANE_ENRICHMENT not in lanes_paused
             wa_free = wa_free and LANE_WHATSAPP not in lanes_paused
             return {"pipelining": True,
-                    "discovery_free": (self._disc_job is None) and not blocked,
+                    "discovery_free": (busy[LANE_DISCOVERY] < cap[LANE_DISCOVERY]) and not blocked,
                     "maps_free": maps_free, "enrich_free": enrich_free, "wa_free": wa_free,
                     "wa_off": _wa_off_safe(),                         # W184
                     "lanes_paused": lanes_paused,                     # W186
                     "lanes_free": maps_free or enrich_free or wa_free,
                     "lane_slots": {
-                        LANE_DISCOVERY: {"busy": busy[LANE_DISCOVERY], "cap": 1},
+                        LANE_DISCOVERY: {"busy": busy[LANE_DISCOVERY], "cap": cap[LANE_DISCOVERY],
+                                         "max": lanes_mod.maps_slots()},             # W217
                         LANE_ENRICHMENT: {"busy": busy[LANE_ENRICHMENT], "cap": cap[LANE_ENRICHMENT]},
                         LANE_WHATSAPP: {"busy": busy[LANE_WHATSAPP], "cap": cap[LANE_WHATSAPP],
                                         "account": account}},
@@ -925,17 +994,15 @@ class Worker(threading.Thread):
             with self._lock:
                 self._inflight.pop(jid, None)
                 self._start_lane.pop(jid, None)
-                if self._disc_job == jid:
-                    self._disc_job = None
+                self._disc_jobs.pop(jid, None)
 
-        # 2. free the discovery slot once that job no longer needs the Maps tab.
+        # 2. free each discovery slot once its job no longer needs the Maps tabs (W217: any number).
         with self._lock:
-            disc_job = self._disc_job
-            disc_pipe = self._inflight.get(disc_job) if disc_job is not None else None
-        if disc_job is not None and disc_pipe is not None and disc_pipe.discovery_slot_free():
-            with self._lock:
-                if self._disc_job == disc_job:
-                    self._disc_job = None
+            disc = [(j, self._inflight.get(j)) for j in self._disc_jobs]
+        for disc_job, disc_pipe in disc:
+            if disc_pipe is not None and disc_pipe.discovery_slot_free():
+                with self._lock:
+                    self._disc_jobs.pop(disc_job, None)
 
         # 3. W144: start the next queued job whose FIRST lane has a free slot right now —
         # Maps tab free for a discovery job, an enrichment / WhatsApp gate slot (minus lanes
@@ -948,7 +1015,9 @@ class Worker(threading.Thread):
         with self._lock:
             n_inflight = len(self._inflight)
             max_inf = max_inflight_jobs()
-            disc_free = self._disc_job is None
+            n_disc = len(self._disc_jobs)
+        # W217: the first Maps job as before; a 2nd+ only with headroom and under the crash guard.
+        disc_free = n_disc == 0 or (n_disc < maps_cap_now(n_disc) and n_inflight < max_inf)
         room = n_inflight < max_inf + 1          # W149: +1 = the discovery overflow slot
         if room and mem_blocked:
             now = time.monotonic()
@@ -981,7 +1050,11 @@ class Worker(threading.Thread):
                     disc_free = False
                 # First queued job whose window is open and whose next lane has room; jobs
                 # outside their window show 'waiting'. The CRM queues highest-priority-first.
+                with self._lock:
+                    running_ids = set(self._inflight)
                 for cand in store.queued_jobs():
+                    if int(cand["id"]) in running_ids:
+                        continue                  # W217: started, phase not flipped yet — never start twice
                     if not in_window(cand["window_start"], cand["window_end"]):
                         if cand["phase"] != "waiting":
                             store.update_job(int(cand["id"]), phase="waiting",
@@ -1027,7 +1100,11 @@ class Worker(threading.Thread):
                 job_id = int(job["id"])
                 with self._lock:
                     if lane == LANE_DISCOVERY:
-                        self._disc_job = job_id
+                        self._disc_jobs[job_id] = self._free_maps_slot()          # W217
+                        if len(self._disc_jobs) > 1:
+                            log.info("job #%s starts Maps in slot %s alongside %d other Maps job(s) — "
+                                     "machine has headroom (W217)", job_id, self._disc_jobs[job_id],
+                                     len(self._disc_jobs) - 1)
                     self._inflight[job_id] = None
                     self._start_lane[job_id] = lane
                 if lane != LANE_DISCOVERY:
@@ -1307,7 +1384,7 @@ class Worker(threading.Thread):
                                    on_event=on_event, should_stop=should_stop,
                                    radius_km=a0["radius_km"], wait_if_paused=wait_if_paused,
                                    center=a0["center"], known_keys=None,
-                                   preset_links=pend)
+                                   preset_links=pend, profile_slot=self.maps_slot_of(job_id))
 
                     def _reopen_stubs() -> int:
                         # W62: places whose panel never opened count as pending too. Their
@@ -1353,7 +1430,8 @@ class Worker(threading.Thread):
                                    on_event=on_event, should_stop=should_stop,
                                    radius_km=area["radius_km"], wait_if_paused=wait_if_paused,
                                    center=area["center"], known_keys=known,
-                                   collect_until=collect_until, collect_target=collect_target)
+                                   collect_until=collect_until, collect_target=collect_target,
+                                   profile_slot=self.maps_slot_of(job_id))           # W217
                         cur = store.get_job(job_id)
                         agg["scraped_base"] = int(cur["scraped_count"] or 0)
                         agg["links_total"] = int(cur["links_found"] or 0)
@@ -1471,8 +1549,7 @@ class Worker(threading.Thread):
             with self._lock:
                 self._inflight.pop(job_id, None)
                 self._start_lane.pop(job_id, None)
-                if self._disc_job == job_id:
-                    self._disc_job = None
+                self._disc_jobs.pop(job_id, None)
             # W183 (CRM T1101): sweep Playwright drivers / Chromes on our profiles that no live
             # webscraper process owns (off-thread: the Windows listing is a ~1 s CIM call).
             try:

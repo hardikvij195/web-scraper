@@ -30,7 +30,9 @@ data/           gitignored: leads.db, browser profiles, exports
 ## Rules
 
 - Slow by default (`SCRAPE_DELAY_SEC=6`). Discovery = exactly two Chrome tabs (collector + opener), each
-  with its own profile, Playwright instance and `Store`. No concurrency in Maps without a proxy pool.
+  with its own profile, Playwright instance and `Store`. W217 (CRM T1814): up to `maps_slots()` Maps jobs at once
+  (CRM `maps_slots__<device>`, default 2, clamp 1..4) — a 2nd+ only with headroom (RAM >= 3 GB free or < 75 % used AND
+  CPU < 75 %, `server.maps_headroom`), each on its own profile pair (`browser-profile[-N]`, `browser-profile-open[-N]`).
 - Collector never calls the lane's `should_stop` / `wait_if_paused` / `on_event` (bound to the lane
   thread's sqlite connection): reads `stop_ev` / `pause_ev`, pushes events to a queue. Commit the stub
   `places` row BEFORE its `job_links` row.
@@ -94,6 +96,7 @@ data/           gitignored: leads.db, browser profiles, exports
 | `MAPS_RELAUNCH_EVERY_PLACES` / `_TILES` | `40` / `20` | planned Maps context relaunch (W120); 0 = off |
 | `WA_RELAUNCH__<DEVICE>` / `MAPS_RELAUNCH__<DEVICE>` / `ENRICH_IDLE__<DEVICE>` | — | T793: per-machine overrides of the three knobs above, pushed from the CRM and refreshed live |
 | `MAX_INFLIGHT_JOBS` | `8` | W144: CRASH GUARD only (clamp 1..12) — never a scheduling knob. Jobs start per LANE: Maps = 1 tab, enrichment = `enrich_slots()`, WhatsApp = `wa_slots()` + a usable account (`server.may_start_job` / `job_next_lane`) |
+| `MAPS_SLOTS[__<DEVICE>]` | `2` | W217 (CRM T1814): most Maps (discovery) jobs at once, clamp 1..4; CRM `maps_slots__<device>` refreshed live. A 2nd+ starts only with headroom (`MAPS_HEADROOM_FREE_MB` 3072 or `MAPS_HEADROOM_USED_PCT` 75, AND `MAPS_HEADROOM_CPU_PCT` 75; unknown = no); never above the crash guard. `1` = pre-W217 |
 | `MAX_INFLIGHT__<DEVICE>` | — | per-machine override of `MAX_INFLIGHT_JOBS` (W128, CRM `lead_gen_settings` Systems setting); read live, refreshed from cloud every 300s |
 | `WA_NO_SESSION_GIVE_UP_SEC` | `900` | W144 (CRM T1024): a WhatsApp lane with no linked account waits this long for a relink (W110), then ends `wa_no_session` so the job ends `incomplete` and the CRM moves its WhatsApp pass to a machine with a session; 0 = wait for ever |
 | `LANE_SLOTS_ENRICHMENT` | `2` | local override of jobs whose enrichment lane may run concurrently (W122 `StageGate`); W135: CRM `enrich_slots__<device>` (clamp 1..3) is the normal knob, refreshed live. W200: honoured under the W153 one-job-per-lane rule too (default 1 there) — the W153/W155/W167 park / release / claimed checks allow that many enrichment jobs; Maps + WhatsApp stay 1 job per lane; W129/W151 RAM guards unchanged |

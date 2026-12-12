@@ -662,6 +662,20 @@ def enrich_slots() -> int:
     return max(1, min(8, n))   # W208 (CRM T1483): 3 -> 8, websites-only machines idle at ~5% CPU
 
 
+def maps_slots() -> int:
+    """W217 (CRM T1814, owner 2026-12-12 "Maps 24x7, more than one Maps job on a machine with spare RAM +
+    CPU"): the most discovery (Google Maps) jobs this machine may run at once. CRM setting
+    `maps_slots__<device>` (pushed as `MAPS_SLOTS__<DEVICE>`, live-refreshed) > env `MAPS_SLOTS` > default 2;
+    clamped 1..4. A 2nd+ Maps job still needs headroom (`server.maps_headroom`) at each decision —
+    without it the lane behaves as before (one Maps job)."""
+    raw = _device_env("MAPS_SLOTS") or os.getenv("MAPS_SLOTS")
+    try:
+        n = int(float(raw)) if raw is not None and str(raw).strip() else 2
+    except (ValueError, TypeError):
+        n = 2
+    return max(1, min(4, n))
+
+
 #: W200 (CRM T1440): parallel websites inside ONE enrichment job. CRM `enrich_concurrency__<device>`
 #: (env `ENRICH_CONCURRENCY__<DEVICE>`, read live) > `ENRICH_CONCURRENCY` (config, default 5); clamp 1..60
 #: (W208, CRM T1483: was 20 — plain httpx, the sites are all different hosts).

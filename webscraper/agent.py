@@ -1256,6 +1256,11 @@ def known_profile_dirs() -> list:
     base = settings.profile_dir.parent
     dirs = [settings.profile_dir, base / "browser-profile-open", base / "fetch-profile",
             base / "camoufox-profile"]
+    try:                                                          # W217: parallel Maps slots 2..4
+        from webscraper.maps import maps_profile_dirs
+        dirs += [d for d in maps_profile_dirs() if d not in dirs]
+    except Exception:                                             # noqa: BLE001
+        pass
     try:
         dirs += [d for d in settings.wa_profiles_dir.iterdir() if d.is_dir()]
     except OSError:
@@ -2353,7 +2358,7 @@ _CONFIG_REFRESH_PREFIXES = (# W212: AI research keys / order / models — a key 
                             # T793: per-machine memory knobs, same live-refresh path
                             "WA_RELAUNCH__", "MAPS_RELAUNCH__", "ENRICH_IDLE__",
                             # W135 (CRM T1011): stage-gate slots per machine
-                            "ENRICH_SLOTS__", "WA_SLOTS__",
+                            "ENRICH_SLOTS__", "WA_SLOTS__", "MAPS_SLOTS__",   # W217: parallel Maps jobs
                             # W181: per-machine Chrome diet switches (read at the next launch)
                             "MAPS_BLOCK_ASSETS__", "CHROME_LEAN_ARGS__",
                             # W183: Chrome Job Object RAM cap (read at the next launch)

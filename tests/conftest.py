@@ -19,3 +19,12 @@ def _fresh_wa_pool(monkeypatch):
     monkeypatch.setattr(wa_verify, "POOL", pool)
     yield pool
     pool.close_all("test teardown", wait=False)
+
+
+@pytest.fixture(autouse=True)
+def _maps_one_slot_by_default(monkeypatch):
+    """W217: a 2nd concurrent Maps job needs live CPU/RAM headroom. Suites written before it assume one
+    Maps job, so tests see "CPU unknown" (= no headroom = one Maps job) unless they patch `_cpu_now`."""
+    from webscraper import server as server_mod
+    monkeypatch.setattr(server_mod, "_cpu_now", lambda: None)
+    monkeypatch.delenv("MAPS_SLOTS", raising=False)

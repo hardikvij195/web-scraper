@@ -638,8 +638,26 @@ class PageCrashes:
 OPENER_PROFILE_NAME = "browser-profile-open"
 
 
-def opener_profile_dir() -> Path:
-    return settings.profile_dir.parent / OPENER_PROFILE_NAME
+def opener_profile_dir(slot: int = 1) -> Path:
+    """W217: Maps slot 1 = `browser-profile-open` (unchanged); slot N>1 = `browser-profile-open-N`."""
+    base = settings.profile_dir.parent / OPENER_PROFILE_NAME
+    return base if int(slot or 1) <= 1 else base.parent / f"{OPENER_PROFILE_NAME}-{int(slot)}"
+
+
+def collector_profile_dir(slot: int = 1) -> Path:
+    """W217 (CRM T1814): every concurrent Maps job gets its OWN pair of Chrome profiles so two Chromes
+    never share one ("profile in use"). Slot 1 = `settings.profile_dir` (`browser-profile`, unchanged);
+    slot N>1 = `browser-profile-N`, created empty on first launch like every other profile here."""
+    base = settings.profile_dir
+    return base if int(slot or 1) <= 1 else base.parent / f"{base.name}-{int(slot)}"
+
+
+def maps_profile_dirs(max_slot: int = 4) -> list[Path]:
+    """W217: every Maps profile dir slots 1..`max_slot` can use (for reaping / killing on exit)."""
+    out: list[Path] = []
+    for n in range(1, max_slot + 1):
+        out += [collector_profile_dir(n), opener_profile_dir(n)]
+    return out
 
 
 def _launch_kwargs(profile_dir: Path, headless: bool) -> dict:
@@ -785,7 +803,7 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                    center: tuple[float, float] | None, known_keys: set[str] | None,
                    collect_until: float | None, collect_target: int | None,
                    stop_ev: threading.Event, pause_ev: threading.Event, result: dict,
-                   geo: "GeoHit | None" = None) -> None:
+                   geo: "GeoHit | None" = None, profile_slot: int = 1) -> None:
     """COLLECTOR thread (W26): the tile × keyword loop, persisting every tile's cards to
     `job_links` + a stub `places` row the moment they are seen, so the opener (and, through
     it, the CRM) can start on them while the next tile is still loading.
@@ -828,8 +846,9 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
 
     try:
         with sync_playwright() as pw:
-            kw = _launch_kwargs(settings.profile_dir, headless)
-            rl = Relauncher(lambda: _open_context(pw, kw), profile_dir=settings.profile_dir,
+            pdir = collector_profile_dir(profile_slot)                # W217
+            kw = _launch_kwargs(pdir, headless)
+            rl = Relauncher(lambda: _open_context(pw, kw), profile_dir=pdir,
                             on_restart=lambda where, n: emit("browser_restart", {"where": where, "attempt": n}))
             ctx, page = rl.open()
             crashes = PageCrashes(rl, emit, "collector")       # W180
@@ -1138,7 +1157,8 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                known_keys: set[str] | None = None,
                collect_until: float | None = None,
                collect_target: int | None = None,
-               preset_links: list[FeedCard] | None = None) -> int:
+               preset_links: list[FeedCard] | None = None,
+               profile_slot: int = 1) -> int:
     """Scrape up to `max_places` (0 = unlimited) for (query, location) into `store`. Returns count saved.
 
     W26 — two Chrome tabs side by side. A COLLECTOR thread runs the tile/keyword loop and
@@ -1210,7 +1230,7 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                     country=country, emit=lambda k, d: events.put((k, d)), radius_km=radius_km,
                     center=center, known_keys=known_keys, collect_until=collect_until,
                     collect_target=collect_target, stop_ev=stop_ev, pause_ev=pause_ev, result=cresult,
-                    geo=geo)
+                    geo=geo, profile_slot=profile_slot)
             finally:
                 collector_done.set()
         collector = threading.Thread(target=_run_collector, name=f"maps-collect-{job_id}", daemon=True)
@@ -1221,8 +1241,8 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
     crashes: PageCrashes | None = None                            # W180
     try:
         with sync_playwright() as pw:
-            kw = _launch_kwargs(opener_profile_dir(), headless)
-            rl = Relauncher(lambda: _open_context(pw, kw), profile_dir=opener_profile_dir(),
+            kw = _launch_kwargs(opener_profile_dir(profile_slot), headless)       # W217
+            rl = Relauncher(lambda: _open_context(pw, kw), profile_dir=opener_profile_dir(profile_slot),
                             on_restart=lambda where, n: emit_direct("browser_restart", {"where": where, "attempt": n}))
             ctx, page = rl.open()
             crashes = PageCrashes(rl, emit_direct, "opener")      # W180

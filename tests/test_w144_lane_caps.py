@@ -149,7 +149,7 @@ def test_capacity_all_idle(cap_env):
     assert c["maps_free"] and c["enrich_free"] and c["wa_free"] and c["lanes_free"]
     assert c["discovery_free"] is True
     assert c["max_inflight"] == 8 and c["hard_max"] == 8
-    assert c["lane_slots"] == {"discovery": {"busy": 0, "cap": 1},
+    assert c["lane_slots"] == {"discovery": {"busy": 0, "cap": 1, "max": 2},
                                "enrichment": {"busy": 0, "cap": 2},
                                "whatsapp": {"busy": 0, "cap": 1, "account": True}}
 
