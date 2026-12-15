@@ -34,6 +34,12 @@ REM timeout, and a credential prompt with no console blocks too) and the autosta
 REM this cmd.exe and never relaunched. Never prompt; give up when the transfer stalls.
 set "GIT_TERMINAL_PROMPT=0"
 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 pull --ff-only -q >> "data\agent.log" 2>&1 && "%PY%" -m pip install -q --timeout 30 --retries 2 -r requirements.txt >> "data\agent.log" 2>&1
+REM T1826: floating stop/start button - once per supervisor start, AFTER the pull so the exe is current.
+REM Kept below the pull line on purpose: a supervisor already running the old file reads on from here.
+if not defined FC_DONE (
+  set "FC_DONE=1"
+  call :floating
+)
 echo [%date% %time%] loop: git/pip step done >> "data\agent.log"
 echo [%date% %time%] starting agent >> "data\agent.log"
 "%PY%" -m webscraper agent --crm --poll 5 >> "data\agent.log" 2>&1
@@ -42,3 +48,19 @@ REM `timeout` blocks forever when there is no console (scheduled task) - 27 zomb
 REM loops were found parked on it (2026-08-26). ping is a sleep that never needs stdin.
 ping -n 16 127.0.0.1 >nul
 goto loop
+
+:floating
+REM T1826: runs a COPY in data\ (gitignored) - a running exe inside the checkout would block `git pull`
+REM the day the exe changes. A newer exe in the repo replaces the running copy; otherwise an already
+REM running (or "hidden until next login") widget is left alone.
+if not exist "scripts\floating-control\FloatingControl.exe" goto :eof
+fc /b "scripts\floating-control\FloatingControl.exe" "data\FloatingControl.exe" >nul 2>&1
+if not errorlevel 1 goto floating_run
+taskkill /f /im FloatingControl.exe >nul 2>&1
+ping -n 2 127.0.0.1 >nul
+copy /y "scripts\floating-control\FloatingControl.exe" "data\FloatingControl.exe" >nul 2>&1
+:floating_run
+if not exist "data\FloatingControl.exe" goto :eof
+tasklist /fi "imagename eq FloatingControl.exe" 2>nul | find /i "FloatingControl.exe" >nul
+if errorlevel 1 start "" "data\FloatingControl.exe"
+goto :eof

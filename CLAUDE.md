@@ -150,6 +150,24 @@ Every machine (PC, MAC, ASUS, DELL, MI) = Maps + Websites only. WhatsApp is off 
 machine (`wa_delete` per account), and the CRM forces `do_wa_verify = false` on every job and creates no WhatsApp follow-up
 (details: `hvt-ai-crm-live/docs/modules.md`). Back on = both keys to 0 + `wa_login` per account.
 
+## Floating stop / start button (Windows, CRM T1826)
+
+`scripts/floating-control/` (`FloatingControl.cs`, `app.manifest`, `build.ps1`, committed `FloatingControl.exe` — the
+machines have no build step; rebuild + commit the exe after every `.cs` change, C# 5 only). A 48 px round always-on-top
+draggable button: GREEN = jobs run, RED = stopped, GREY = CRM not reachable. Click -> "Stop all jobs on <device>" /
+"Start all jobs on <device>" (Yes/No), "Refresh now", "Hide until next login", "Exit". Polls every 30 s.
+
+- Stop = PAUSE IN PLACE, not `stop-agent.ps1`: CRM edge function `lead-finder-agent` actions `self_pause` /
+  `self_resume` / `self_state` (token's own machine row only, 404 otherwise; no heartbeat, no job row touched).
+  `self_pause` = `lead_gen_agents.enabled=false` + `lane_pause__<device>` = `maps,websites,whatsapp`, previous value
+  kept in `lane_pause_saved__<device>`. `self_resume` = `enabled=true` + the saved lanes back; `whatsapp` always stays
+  paused (saved value missing / full -> `whatsapp`). The agent follows within ~45 s (`LANE_PAUSE_REFRESH_SEC`).
+- Token / URL / device are read like `start-agent.ps1` `CrmTarget` (`.env` `CRM_AGENT_TOKEN`, `data\device_name`).
+- Autostart: `run-agent-loop.bat` `:floating`, once per supervisor start after the `git pull` — copies the exe to
+  `data\FloatingControl.exe` and runs THAT (a running exe inside the checkout would block the next pull); a changed
+  exe in the repo replaces the running copy. Single instance (mutex). Position `data\floating-control.json`, state
+  changes `data\floating-control.log`.
+
 ## Stage slots (W122 / W135 / W136 / W144)
 
 W144: there is NO job cap. The Worker starts a queued job when the lane it needs FIRST (`job_next_lane`:
