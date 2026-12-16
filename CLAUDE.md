@@ -20,6 +20,8 @@ webscraper/
   extractors.py pure parsing (the tested part)
   store.py      sqlite3: jobs, places, job_links, wa_checks; _migrate(); exports
   wa_verify.py  WhatsApp Web check per number, account rotation
+  pause.py      W220: machine-wide pause on disk + what the agent is doing (floating button)
+  floating.py   W220: starts the floating button, reports it in the self-check
   healthcheck.py  `python -m webscraper doctor`
   chrome_args.py  W169: the shared lean Chrome flag list (`lean_args(kind)` / `merge_args`) for every launch
 vercel-app/     Lead Finder Cloud SaaS (web-scraper-leads.vercel.app), own Supabase gfgkcnjxvxlusplwmvae
@@ -150,23 +152,29 @@ Every machine (PC, MAC, ASUS, DELL, MI) = Maps + Websites only. WhatsApp is off 
 machine (`wa_delete` per account), and the CRM forces `do_wa_verify = false` on every job and creates no WhatsApp follow-up
 (details: `hvt-ai-crm-live/docs/modules.md`). Back on = both keys to 0 + `wa_login` per account.
 
-## Floating stop / start button (Windows, CRM T1826)
+## Floating stop / start button (Windows + Mac, CRM T1826 / T1843)
 
-`scripts/floating-control/` (`FloatingControl.cs`, `app.manifest`, `build.ps1`, committed `FloatingControl.exe` — the
-machines have no build step; rebuild + commit the exe after every `.cs` change, C# 5 only). A 48 px round always-on-top
-draggable button: GREEN = jobs run, RED = stopped, GREY = CRM not reachable. Click -> "Stop all jobs on <device>" /
-"Start all jobs on <device>" (Yes/No), "Refresh now", "Hide until next login", "Exit". Polls every 30 s.
+`scripts/floating-control/`: Windows = `FloatingControl.cs` + committed `FloatingControl.exe` (`build.ps1`, C# 5 only;
+rebuild + commit the exe after every `.cs` change), Mac = `floating_mac.py` (PyObjC, all logic in `Control`, tested on
+any OS). Same behaviour, change both. GREEN = jobs run, AMBER = stopping, RED = stopped, GREY = CRM or agent not
+reachable. Click -> "Stop / Start all jobs on <device>", "Refresh now", "Hide until next login", "Exit".
 
-- Stop = PAUSE IN PLACE, not `stop-agent.ps1`: CRM edge function `lead-finder-agent` actions `self_pause` /
-  `self_resume` / `self_state` (token's own machine row only, 404 otherwise; no heartbeat, no job row touched).
-  `self_pause` = `lead_gen_agents.enabled=false` + `lane_pause__<device>` = `maps,websites,whatsapp`, previous value
-  kept in `lane_pause_saved__<device>`. `self_resume` = `enabled=true` + the saved lanes back; `whatsapp` always stays
-  paused (saved value missing / full -> `whatsapp`). The agent follows within ~45 s (`LANE_PAUSE_REFRESH_SEC`).
-- Token / URL / device are read like `start-agent.ps1` `CrmTarget` (`.env` `CRM_AGENT_TOKEN`, `data\device_name`).
-- Autostart: `run-agent-loop.bat` `:floating`, once per supervisor start after the `git pull` — copies the exe to
-  `data\FloatingControl.exe` and runs THAT (a running exe inside the checkout would block the next pull); a changed
-  exe in the repo replaces the running copy. Single instance (mutex). Position `data\floating-control.json`, state
-  changes `data\floating-control.log`.
+- **The pause is a file (W220, `webscraper/pause.py`): `data/agent.paused`.** The click writes it first, so it works
+  offline and survives a watchdog restart and a reboot; every lane reads it (`lanes.paused_lanes`). A pause made in the
+  CRM (`lane_pause__<device>` with maps + websites) is mirrored into it. `synced: false` = the CRM was not reached yet;
+  button and agent retry. Never delete the file by hand while the CRM still says paused (it comes back).
+- **Paused = no work AND no browser.** Maps: both tabs close, a tile cut mid-scroll is redone, a place not opened yet
+  stays unopened; websites: sites in hand get `STOP_GRACE_SEC` (8 s), the rest stay `pending`. Maps time limit does not run.
+- **The colour is what the agent really does:** `data/agent.state.json` (every 2 s) `working` = lanes working + open
+  browsers; red only at 0. Any new browser must go through `Relauncher(profile_dir=)` or it is not counted.
+- While paused nothing may fail a waiting job: `_fail_unstarted` and the lane-busy release skip it (before W220 a paused
+  machine that restarted failed its jobs after 5 min and restarted itself again and again).
+- CRM side: edge function `lead-finder-agent` actions `self_pause` / `self_resume` / `self_state` (token's own machine
+  only; no job row touched). `self_pause` = `enabled=false` + `lane_pause__<device>` = `maps,websites,whatsapp`, previous
+  value in `lane_pause_saved__<device>`; `self_resume` puts it back, `whatsapp` always stays paused.
+- Started by the agent (`webscraper/floating.py` `ensure()`, `FLOATING_BUTTON=0` = off): a changed button replaces the
+  running one at every agent start; Windows runs a copy in `data\`. Self-check `floating_button` (CRM Setup tab) says
+  whether it is on the screen and what it shows. Log `data/floating-control.log`.
 
 ## Stage slots (W122 / W135 / W136 / W144)
 

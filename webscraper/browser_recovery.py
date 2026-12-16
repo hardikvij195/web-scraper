@@ -539,6 +539,11 @@ def is_closed(e: Exception) -> bool:
             or "browser closed" in m)
 
 
+#: W220 (CRM T1843): profile dirs whose browser is open right now (Maps tabs + the websites fallback).
+#: `pause.snapshot` reads it: the floating button says "stopped" only once this is empty.
+OPEN_PROFILES: set[str] = set()
+
+
 class Relauncher:
     """Owns a browser context+page pair and can rebuild it after a crash.
 
@@ -578,6 +583,7 @@ class Relauncher:
             self.ctx, self.page = self._open_fn()
         else:
             self.ctx, self.page = launch_evicting(self._open_fn, self._profile_dir, "relaunch")
+            OPEN_PROFILES.add(str(self._profile_dir))             # W220
         self._recycle_gen = _RECYCLE_GEN[0]
         close_blank_pages(self.ctx, keep=self.page)
         return self.current
@@ -615,6 +621,8 @@ class Relauncher:
         except Exception:                                         # noqa: BLE001
             pass
         self.ctx = self.page = None
+        if self._profile_dir is not None:
+            OPEN_PROFILES.discard(str(self._profile_dir))         # W220
 
     def recycle(self, where: str) -> tuple[Any, Any]:
         """W120 (CRM T767): planned relaunch to hand memory back — a headed Maps tab grows

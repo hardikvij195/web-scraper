@@ -1,8 +1,12 @@
 // FloatingControl - a small always-on-top round button for a Lead Finder Windows machine (CRM T1826).
-//   GREEN = jobs run on this machine, RED = paused (stopped by hand), GREY = CRM not reachable.
+//   GREEN = jobs run on this machine, AMBER = stopping (work or a browser window still open),
+//   RED = stopped, GREY = CRM not reachable / agent not running.
 //   Click -> "Stop all jobs on <device>" / "Start all jobs on <device>" (Yes/No), "Hide until next login", "Exit".
 // Stop = PAUSE IN PLACE (CRM edge function lead-finder-agent, action self_pause): the jobs stay on this
 // machine and go on after Start (self_resume). State is polled every 30 s (self_state).
+// 2.0 (T1843): the click writes data\agent.paused FIRST - the agent obeys that file within seconds, with or
+// without internet, and it survives restarts and reboots. What the agent really does comes from
+// data\agent.state.json (rewritten every 2 s); the button is red only when nothing works any more.
 // Token + device are read exactly like scripts\start-agent.ps1 (CrmTarget): .env CRM_AGENT_TOKEN,
 // data\device_name. Built by build.ps1 with the .NET Framework C# 5 compiler - keep the code C# 5.
 using System;
@@ -20,7 +24,7 @@ using System.Windows.Forms;
 
 static class Program
 {
-    public const string Version = "1.0.0";
+    public const string Version = "2.0.0";
 
     [STAThread]
     static void Main(string[] args)
@@ -65,12 +69,18 @@ class CrmTarget
 
 class Dot : Form
 {
-    enum St { Unknown, Running, Paused }
+    enum St { Unknown, Running, Stopping, Paused }
 
     readonly string root;
     readonly string posFile;
     readonly string logFile;
+    readonly string pauseFile, stateFile, statusFile;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer localTimer = new System.Windows.Forms.Timer();
+    bool crmKnown = false, crmPaused = false;
+    string crmErr = "";
+    int ticks = 0;
+    string queued = null;
     readonly ToolTip tip = new ToolTip();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     St state = St.Unknown;
@@ -87,6 +97,9 @@ class Dot : Form
         root = rootDir;
         posFile = Path.Combine(root, "data\\floating-control.json");
         logFile = Path.Combine(root, "data\\floating-control.log");
+        pauseFile = Path.Combine(root, "data\\agent.paused");
+        stateFile = Path.Combine(root, "data\\agent.state.json");
+        statusFile = Path.Combine(root, "data\\floating-control.status.json");
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -103,6 +116,8 @@ class Dot : Form
         tip.AutoPopDelay = 15000;
         timer.Interval = 30000;
         timer.Tick += delegate { Poll(); };
+        localTimer.Interval = 2000;
+        localTimer.Tick += delegate { Evaluate("local"); if (ticks++ % 15 == 0) WriteStatus(); };
     }
 
     protected override CreateParams CreateParams
@@ -121,6 +136,7 @@ class Dot : Form
         Render();
         UpdateTip();
         timer.Start();
+        localTimer.Start();
         Poll();
     }
 
@@ -219,6 +235,46 @@ class Dot : Form
         catch (Exception) { }
     }
 
+    // ---------- this machine's pause + what the agent is doing ----------
+
+    Dictionary<string, object> ReadJson(string path)
+    {
+        try
+        {
+            string text;
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8)) text = sr.ReadToEnd();
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+        }
+        catch (Exception) { return null; }
+    }
+
+    void WritePause(bool synced)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(pauseFile));
+        File.WriteAllText(pauseFile, "{\"by\": \"button\", \"synced\": " + (synced ? "true" : "false") + ", \"at\": \"" +
+            DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "+00:00\"}");
+    }
+
+    bool PauseUnsynced()
+    {
+        if (!File.Exists(pauseFile)) return false;
+        Dictionary<string, object> d = ReadJson(pauseFile);
+        return d != null && d.ContainsKey("synced") && !Convert.ToBoolean(d["synced"]);
+    }
+
+    // For the agent's self-check (CRM Setup tab): is this button on the screen and what does it show.
+    void WriteStatus()
+    {
+        try
+        {
+            long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+            File.WriteAllText(statusFile, "{\"ts\": " + ts + ", \"version\": \"" + Program.Version + "\", \"visible\": " +
+                (Visible ? "true" : "false") + ", \"x\": " + Left + ", \"y\": " + Top + ", \"state\": \"" + state.ToString().ToUpperInvariant() + "\"}");
+        }
+        catch (Exception) { }
+    }
+
     // ---------- CRM ----------
 
     static Dictionary<string, object> Post(CrmTarget t, string action)
@@ -263,11 +319,16 @@ class Dot : Form
         return r;
     }
 
-    void Poll() { Call("self_state", false); }
+    // A stop the CRM has not heard about yet (clicked while offline) is sent again instead of asking.
+    void Poll() { Call(PauseUnsynced() ? "self_pause" : "self_state", false); }
 
     void Call(string action, bool showError)
     {
-        if (busy) return;
+        if (busy)
+        {   // a background poll is under way: a click waits for it instead of being dropped
+            if (showError) queued = action;
+            return;
+        }
         busy = true;
         CrmTarget t = ReadTarget();
         ThreadPool.QueueUserWorkItem(delegate
@@ -281,8 +342,15 @@ class Dot : Form
                 BeginInvoke((MethodInvoker)delegate
                 {
                     busy = false;
+                    string next = queued; queued = null;   // a click made while this call ran
+                    if (err == null && action == "self_pause" && File.Exists(pauseFile)) try { WritePause(true); } catch (Exception) { }
+                    if (err == null && action == "self_resume" && next != "self_pause") try { File.Delete(pauseFile); } catch (Exception) { }
                     Apply(t, action, r, err);
-                    if (err != null && showError)
+                    if (next != null) { Call(next, true); return; }
+                    if (err != null && showError && action == "self_pause")
+                        MessageBox.Show(this, "Stopped on this machine.\n\nThe CRM could not be reached (" + err + "). It is told as soon as it answers again.",
+                            "Lead Finder - " + t.Device, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    else if (err != null && showError)
                         MessageBox.Show(this, "Could not reach the CRM:\n" + err + "\n\nNothing was changed. Try again.",
                             "Lead Finder - " + t.Device, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 });
@@ -294,30 +362,71 @@ class Dot : Form
     void Apply(CrmTarget t, string action, Dictionary<string, object> r, string err)
     {
         device = t.Device;
-        if (r == null)
+        crmKnown = r != null;
+        crmErr = err ?? "";
+        if (r != null)
+        {
+            crmPaused = Convert.ToBoolean(r["paused"]);
+            runningJobs = r.ContainsKey("running_jobs") ? Convert.ToInt32(r["running_jobs"]) : 0;
+        }
+        Evaluate(action);
+    }
+
+    // The colour = what this machine really does: the pause file, the agent's own report, then the CRM.
+    void Evaluate(string action)
+    {
+        St was = state;
+        bool here = File.Exists(pauseFile);
+        bool paused = here || (crmKnown && crmPaused);
+        Dictionary<string, object> a = ReadJson(stateFile);
+        double age = 1e9;
+        int working = 0;
+        try
+        {
+            if (a != null)
+            {
+                age = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds - Convert.ToDouble(a["ts"]);
+                working = Convert.ToInt32(a["working"]);
+            }
+        }
+        catch (Exception) { }
+        bool alive = age < 90;
+        string jobs = runningJobs + (runningJobs == 1 ? " job" : " jobs");
+        if (paused && alive && working > 0)
+        {
+            state = St.Stopping;
+            detail = "STOPPING - finishing the lead in hand, closing the browsers";
+        }
+        else if (paused)
+        {
+            state = St.Paused;
+            detail = "STOPPED - " + jobs + " waiting on this machine" + (PauseUnsynced() ? " (CRM not told yet)" : "");
+        }
+        else if (!alive)
         {
             state = St.Unknown;
-            detail = "CRM not reachable (" + err + ")";
+            detail = "the Lead Finder agent is not running on this machine (or is restarting)";
+        }
+        else if (!crmKnown)
+        {
+            state = St.Unknown;
+            detail = crmErr == "" ? "checking..." : "CRM not reachable (" + crmErr + ")";
         }
         else
         {
-            bool paused = Convert.ToBoolean(r["paused"]);
-            runningJobs = r.ContainsKey("running_jobs") ? Convert.ToInt32(r["running_jobs"]) : 0;
-            state = paused ? St.Paused : St.Running;
-            string jobs = runningJobs + (runningJobs == 1 ? " job" : " jobs");
-            detail = paused ? "STOPPED - " + jobs + " waiting on this machine" : "RUNNING - " + jobs + " in progress";
+            state = St.Running;
+            detail = "RUNNING - " + jobs + " in progress";
         }
-        string line = action + " -> " + device + ": " + detail +
-            (r != null ? " [enabled=" + Convert.ToString(r["enabled"]) + " lane_pause=" + Convert.ToString(r["lane_pause"]) + "]" : "");
-        string key = (action == "self_state" ? "" : action) + state + "|" + runningJobs + "|" + detail;
-        if (key != lastLogged) { lastLogged = key; Log(line); }
-        Render();
+        string key = (action.StartsWith("self_state") || action == "local" ? "" : action) + state + "|" + detail;
+        if (key != lastLogged) { lastLogged = key; Log(action + " -> " + device + ": " + detail + (crmErr != "" ? " [" + crmErr + "]" : "")); }
+        if (was != state) { Render(); WriteStatus(); }
         UpdateTip();
     }
 
     void UpdateTip()
     {
-        tip.SetToolTip(this, "Lead Finder - " + device + "\n" + detail + "\nClick: stop / start all jobs");
+        string text = "Lead Finder - " + device + "\n" + detail + "\nClick: stop / start all jobs";
+        if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);   // every 2 s: do not make it flicker
     }
 
     // ---------- drawing (per-pixel alpha layered window = a smooth round button) ----------
@@ -326,7 +435,7 @@ class Dot : Form
     {
         if (!IsHandleCreated) return;
         int s = Width;
-        Color c = state == St.Running ? Color.FromArgb(34, 160, 72) : state == St.Paused ? Color.FromArgb(214, 48, 49) : Color.FromArgb(128, 128, 128);
+        Color c = state == St.Running ? Color.FromArgb(34, 160, 72) : state == St.Stopping ? Color.FromArgb(217, 119, 6) : state == St.Paused ? Color.FromArgb(214, 48, 49) : Color.FromArgb(128, 128, 128);
         using (Bitmap bmp = new Bitmap(s, s, PixelFormat.Format32bppArgb))
         {
             using (Graphics g = Graphics.FromImage(bmp))
@@ -345,7 +454,7 @@ class Dot : Form
                     {   // play triangle
                         g.FillPolygon(w, new PointF[] { new PointF(cx - u * 0.7f, cy - u), new PointF(cx - u * 0.7f, cy + u), new PointF(cx + u * 1.1f, cy) });
                     }
-                    else if (state == St.Paused)
+                    else if (state == St.Paused || state == St.Stopping)
                     {   // stop square
                         g.FillRectangle(w, cx - u * 0.85f, cy - u * 0.85f, u * 1.7f, u * 1.7f);
                     }
@@ -424,11 +533,11 @@ class Dot : Form
         menu.Items.Add(head);
         menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem stop = new ToolStripMenuItem("Stop all jobs on " + device);
-        stop.Enabled = state != St.Paused && !busy;
+        stop.Enabled = state != St.Paused && state != St.Stopping;
         stop.Click += delegate { Confirm(true); };
         menu.Items.Add(stop);
         ToolStripMenuItem start = new ToolStripMenuItem("Start all jobs on " + device);
-        start.Enabled = state != St.Running && !busy;
+        start.Enabled = state != St.Running;
         start.Click += delegate { Confirm(false); };
         menu.Items.Add(start);
         ToolStripMenuItem refresh = new ToolStripMenuItem("Refresh now");
@@ -436,7 +545,7 @@ class Dot : Form
         menu.Items.Add(refresh);
         menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem hide = new ToolStripMenuItem("Hide until next login");
-        hide.Click += delegate { timer.Stop(); Hide(); Log("hidden until next login"); };
+        hide.Click += delegate { timer.Stop(); Hide(); WriteStatus(); Log("hidden until next login"); };
         menu.Items.Add(hide);
         ToolStripMenuItem exit = new ToolStripMenuItem("Exit");
         exit.Click += delegate { Close(); };
@@ -452,6 +561,13 @@ class Dot : Form
         DialogResult a = MessageBox.Show(this, q, "Lead Finder - " + device, MessageBoxButtons.YesNo,
             stop ? MessageBoxIcon.Warning : MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (a != DialogResult.Yes) return;
+        if (stop)
+        {
+            try { WritePause(false); }
+            catch (Exception ex) { Log("could not write agent.paused: " + ex.Message); }
+            Evaluate("click stop");
+        }
+        else Log("click start");
         Call(stop ? "self_pause" : "self_resume", true);
     }
 

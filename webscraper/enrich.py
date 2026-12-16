@@ -573,6 +573,10 @@ async def crawl_site(client: httpx.AsyncClient, website: str,
     return c, None
 
 
+#: W220: how long sites already being crawled may still finish after a stop / pause.
+STOP_GRACE_SEC = 8.0
+
+
 async def enrich_places(store: Store, rows: list[dict[str, Any]], concurrency: int | None = None,
                         country: str | None = None,
                         on_progress: Callable[[dict[str, Any], str], None] | None = None,
@@ -726,6 +730,8 @@ async def enrich_places(store: Store, rows: list[dict[str, Any]], concurrency: i
                     on_progress(r, "no_website", fields)
                 return
             async with sem:
+                if should_stop():                                 # W220: pressed while this one queued
+                    return
                 try:
                     dom = domain_of(website) or website
                     task = domain_tasks.get(dom)
@@ -781,9 +787,23 @@ async def enrich_places(store: Store, rows: list[dict[str, Any]], concurrency: i
             if on_progress:
                 on_progress(r, status, fields)
 
+        async def cut_when_stopped(tasks: list[asyncio.Task]) -> None:
+            """W220 (CRM T1843): stop / pause pressed - sites in hand get STOP_GRACE_SEC, then they are
+            dropped. A dropped row is never written, so it stays `pending` and is crawled next time."""
+            while not should_stop():
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(STOP_GRACE_SEC)
+            for t in [*tasks, *domain_tasks.values()]:
+                t.cancel()
+
+        tasks = [asyncio.ensure_future(one(r)) for r in rows]
+        cutter = asyncio.ensure_future(cut_when_stopped(tasks))
         try:
-            await asyncio.gather(*(one(r) for r in rows))
+            for res in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
         finally:
+            cutter.cancel()
             # Chromium outlives the event loop unless we say otherwise, and the enrichment
             # lane calls this once per batch — leaking here would be one browser per batch.
             if browser["fetcher"] is not None:

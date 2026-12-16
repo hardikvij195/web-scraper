@@ -547,6 +547,16 @@ def _git_rev() -> str:
         return ""
 
 
+def _floating_button() -> dict:
+    """W220 (CRM T1843): is the floating stop / start button on this machine's screen?"""
+    from webscraper.floating import status
+    try:
+        ok, detail = status()
+    except Exception as e:                                        # noqa: BLE001
+        ok, detail = False, f"floating button check failed: {e}"
+    return _check(ok, detail, "restart the agent on this machine", optional=True)
+
+
 def run_checks() -> dict:
     """{'checks': {name: {ok, detail, fix, optional?}}, 'ok': all required pass, 'os', 'version', 'git'}."""
     checks = {
@@ -565,6 +575,7 @@ def run_checks() -> dict:
         "fd_limit": _fd_limit(),
         "autostart": _autostart(),
         "reboot_survival": _reboot_survival(),
+        "floating_button": _floating_button(),
     }
     required_ok = all(c["ok"] for c in checks.values() if not c.get("optional"))
     return {

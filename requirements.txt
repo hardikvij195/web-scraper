@@ -11,5 +11,6 @@ tldextract>=5
 fastapi>=0.110
 uvicorn>=0.29
 openpyxl>=3.1
+pyobjc-framework-Cocoa>=11; sys_platform == "darwin"  # W220: the floating stop/start button on the Mac
 psycopg2-binary>=2.9  # optional, only for direct-Postgres Supabase (REST sync needs no extra deps)
 pytest>=8

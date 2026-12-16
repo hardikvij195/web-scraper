@@ -1061,6 +1061,11 @@ class Worker(threading.Thread):
                                              message=f"waiting for run window {cand['window_start']}–{cand['window_end']}")
                         continue
                     nl = self._next_lane(store, cand)
+                    if nl in _lp:
+                        # W220: waiting for Start, not for a busy lane — never handed back meanwhile
+                        self._wa_unstartable.pop(int(cand["id"]), None)
+                        self._lane_wait_since.pop(int(cand["id"]), None)
+                        continue
                     if not may_start_job(nl, disc_free=disc_free, enrich_free=enr_free, wa_free=wa_free,
                                          wa_account=wa_account, n_inflight=n_inflight, max_inflight=max_inf):
                         # W150: a cloud job that only needs WhatsApp, on a machine with no usable
@@ -1181,10 +1186,23 @@ class Worker(threading.Thread):
 
             def wait_if_paused(j=job_id) -> None:
                 """Block between places while the run window is closed (checked every 30 s)."""
+                nonlocal deadline, collect_until
                 s = disc["store"]
                 # W186: the Maps lane paused by hand on the CRM Systems page
-                lanes_mod.wait_while_paused(j, LANE_DISCOVERY, lambda: s.stop_requested(j),
-                                            lambda m: s.update_job(j, message=m))
+
+                def _note(m: str) -> None:
+                    s.log(j, LANE_DISCOVERY, m)                   # W220: in the job log too
+                    s.update_job(j, message=m)
+                t_pause = time.monotonic()
+                was_paused = lanes_mod.lane_paused(LANE_DISCOVERY)
+                lanes_mod.wait_while_paused(j, LANE_DISCOVERY, lambda: s.stop_requested(j), _note)
+                if was_paused:                                    # W220: paused time is not Maps time
+                    gone = time.monotonic() - t_pause
+                    if collect_until is not None:
+                        collect_until += gone
+                    if deadline is not None:
+                        deadline += gone
+                        s.update_job(j, maps_deadline_at=_wall(max(1.0, deadline - time.monotonic())))
                 paused = False
                 while not in_window(w_start, w_end) and not s.stop_requested(j):
                     if not paused:
@@ -1383,6 +1401,7 @@ class Worker(threading.Thread):
                                    headless=False, country=job["country"],
                                    on_event=on_event, should_stop=should_stop,
                                    radius_km=a0["radius_km"], wait_if_paused=wait_if_paused,
+                                   is_paused=lambda: lanes_mod.lane_paused(LANE_DISCOVERY),   # W220
                                    center=a0["center"], known_keys=None,
                                    preset_links=pend, profile_slot=self.maps_slot_of(job_id))
 
@@ -1429,6 +1448,7 @@ class Worker(threading.Thread):
                                    headless=False, country=job["country"],   # W65 — see above
                                    on_event=on_event, should_stop=should_stop,
                                    radius_km=area["radius_km"], wait_if_paused=wait_if_paused,
+                                   is_paused=lambda: lanes_mod.lane_paused(LANE_DISCOVERY),   # W220
                                    center=area["center"], known_keys=known,
                                    collect_until=collect_until, collect_target=collect_target,
                                    profile_slot=self.maps_slot_of(job_id))           # W217

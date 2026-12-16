@@ -278,7 +278,9 @@ def _read_hints(action, r) -> None:
             _HINT["cmd"] = h["x-lf-cmd"] == "1"
             _HINT["cmd_at"] = time.monotonic()
             en = h.get("x-lf-enabled")
-            _HINT["enabled"] = None if en is None else en == "1"
+            was, _HINT["enabled"] = _HINT["enabled"], None if en is None else en == "1"
+            if was is not None and was != _HINT["enabled"]:
+                _last_pause_refresh[0] = 0.0                      # W220: switched on / off — read the pause now
         if action == "jobs":
             np = float(h.get("x-lf-next-poll") or 0)
             _HINT["jobs_next_at"] = time.monotonic() + min(max(np, 0.0), JOBS_HINT_MAX_SEC)
@@ -569,6 +571,10 @@ class CrmCloud:
         r.raise_for_status()
         d = r.json()
         return d if isinstance(d, dict) else {}
+
+    def self_pause(self) -> None:
+        """W220 (CRM T1843): the same call the floating button makes (T1826). Raises on failure."""
+        self._post(crm_payload("self_pause")).raise_for_status()
 
     def map_cells(self, op: str, **kw) -> dict | None:
         """W218 (CRM T1816): the Maps grid ledger + job squares (`map_cells` action, ops status / record /
@@ -1208,6 +1214,10 @@ def _cancelled_by_crm(store: Store, job_id: int) -> bool:
     return any(any(m in str(l["message"] or "").lower() for m in _CRM_STOP_MARKS) for l in logs)
 
 
+#: W220: when `_fail_unstarted` last saw this machine paused (monotonic; 0 = never).
+_UNSTARTED_HOLD = [0.0]
+
+
 def _fail_unstarted(cloud: "Cloud | CrmCloud", store: Store, kind: str, srv) -> None:
     """Job #32 on the Dell Vostro (2026-08-27) sat at 'queued' for 11 minutes: the agent
     claimed it, the heartbeat stayed green, and nothing ever ran. Here every mirrored
@@ -1220,6 +1230,14 @@ def _fail_unstarted(cloud: "Cloud | CrmCloud", store: Store, kind: str, srv) -> 
         "AND phase='queued'", (kind,)).fetchall()
     if not rows:
         return
+    # W220 (CRM T1843): a paused machine starts nothing on purpose. DELL 2026-12-16: the jobs of a
+    # paused + restarted machine were failed here after 5 min and the agent restarted itself in a loop.
+    from webscraper.lanes import paused_lanes
+    if {"discovery", "enrichment"} & set(paused_lanes()):
+        _UNSTARTED_HOLD[0] = time.monotonic()
+        return
+    if _UNSTARTED_HOLD[0] and time.monotonic() - _UNSTARTED_HOLD[0] < START_GRACE_SEC:
+        return                                                    # just started again: a full grace first
     now = datetime.now(timezone.utc)
     restart = False
     for r in rows:
@@ -1585,6 +1603,12 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
     _ledger.CLOUD_CALL = getattr(cloud, "map_cells", None)
     if isinstance(cloud, CrmCloud):                    # W122
         cloud.capacity_fn = srv.worker.capacity
+    from webscraper import floating, pause
+    if pause.locally_paused():
+        log.warning("this machine is paused (floating button / CRM) — jobs wait until Start (W220)")
+    if kind == "crm":
+        pause.start_state_writer(srv.worker)
+        floating.ensure()
     if not srv.worker.is_alive():
         srv.worker.start()                   # same Worker the local UI uses
     store = Store()
@@ -1606,6 +1630,9 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
         log.info("requeued %d job(s) left mid-run by a previous agent", orphans)
     # Pull API keys from the cloud/CRM (Setup tab) — local .env always wins.
     import os
+    from webscraper import pause as _pause
+    _pause.push_to_crm(cloud)                                     # W220: clicked while we were off / offline
+    _cfg_at = time.time()
     try:
         for k, v in cloud.config().items():
             env = k.upper()  # gemini_api_key -> GEMINI_API_KEY
@@ -1613,6 +1640,7 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
                 os.environ[env] = v
                 _CLOUD_ENV.add(env)  # W128: eligible for the periodic refresh below
                 log.info("config: %s set from cloud", env)
+        _apply_machine_pause(_cfg_at)                             # W220
     except httpx.HTTPError as e:
         log.warning("config fetch failed (continuing with local .env): %s", e)
     _apply_stage_slots()                                          # W135
@@ -1680,6 +1708,16 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
             log.warning("CRM accepts this agent's token again — leaving the token-revoked standby (W193)")
             _STANDBY[0] = False
             _STANDBY_BY_TOKEN[0] = False
+
+        # W220: "Start" on the floating button after a CRM "Stop agent". The button switches the machine
+        # on in the CRM but cannot send the `start` command a parked agent waits for.
+        if not _STANDBY[0]:
+            _standby_off_seen[0] = False
+        elif _HINT["enabled"] is False:
+            _standby_off_seen[0] = True
+        elif _HINT["enabled"] and _standby_off_seen[0] and not _STANDBY_BY_TOKEN[0]:
+            log.info("switched on again in the CRM — leaving standby (W220)")
+            _STANDBY[0] = _standby_off_seen[0] = False
 
         if _STANDBY[0]:
             # Parked: heartbeat and commands only. `jobs()` is what carries the
@@ -1758,6 +1796,8 @@ def run_agent(base: str, token: str, poll_sec: int = 15, kind: str = "saas") -> 
 _STANDBY = [False]
 #: W193: True while _STANDBY was set by a revoked token (not a manual Stop) — cleared on the next accepted call.
 _STANDBY_BY_TOKEN = [False]
+#: W220: the CRM said `enabled = false` since this standby began (so a later `true` is a real Start).
+_standby_off_seen = [False]
 
 
 # -- W142 (CRM T1020): main-loop watchdog ----------------------------------------------------
@@ -2436,8 +2476,11 @@ def _refresh_cloud_config(cloud: "CrmCloud", *, force: bool = False) -> None:
     refresh instead of needing a restart. Only ever overwrites a name in `_CLOUD_ENV`
     (came from the cloud at agent start) — a local `.env`/process value keeps winning,
     same rule as the one-time apply. A fetch failure never breaks the caller's loop."""
+    from webscraper import pause
     now = time.monotonic()
     pause_only = False
+    if pause.local_changed():
+        _last_pause_refresh[0] = 0.0                              # W220: the button was just pressed here
     if not force and (now - _last_config_refresh[0]) < CONFIG_REFRESH_SEC:
         if now - _last_pause_refresh[0] < LANE_PAUSE_REFRESH_SEC:
             return
@@ -2445,6 +2488,8 @@ def _refresh_cloud_config(cloud: "CrmCloud", *, force: bool = False) -> None:
     else:
         _last_config_refresh[0] = now
     _last_pause_refresh[0] = now
+    pause.push_to_crm(cloud)                                      # W220
+    fetched_at = time.time()
     try:
         cfg = cloud.config()
     except httpx.HTTPError as e:
@@ -2470,7 +2515,19 @@ def _refresh_cloud_config(cloud: "CrmCloud", *, force: bool = False) -> None:
         if os.environ.get(env) != v:
             log.info("config: %s changed by cloud refresh (%r -> %r)", env, os.environ.get(env), v)
             os.environ[env] = v
+    _apply_machine_pause(fetched_at)
     _apply_stage_slots()
+
+
+def _apply_machine_pause(fetched_at: float) -> None:
+    """W220 (CRM T1843): keep data/agent.paused in step with `lane_pause__<device>`. Never raises."""
+    try:
+        from webscraper import pause
+        from webscraper.lanes import _device_env, parse_lane_pause
+        lanes = parse_lane_pause(_device_env("LANE_PAUSE"), os.getenv("LANE_PAUSE"))
+        pause.apply_crm({"discovery", "enrichment"} <= lanes, fetched_at)
+    except Exception:                                             # noqa: BLE001
+        log.warning("could not apply the machine pause", exc_info=True)
 
 
 def _apply_lane_pause_removed(cfg: dict) -> None:

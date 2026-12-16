@@ -54,20 +54,31 @@ class CaptchaError(RuntimeError):
     pass
 
 
+class _PauseNow(Exception):
+    """W220: raised inside a tile's scroll loop when the machine is paused; the tile is redone later."""
+
+
 @dataclass
 class Pacing:
     delay_sec: float = settings.delay_sec
     pause_every: int = settings.pause_every
     pause_sec: float = settings.pause_sec
+    #: W220: cuts a wait short (the machine was paused) so the window closes at once
+    interrupt: Callable[[], bool] | None = None
+
+    def _nap(self, sec: float) -> None:
+        end = time.monotonic() + sec
+        while (left := end - time.monotonic()) > 0 and not (self.interrupt and self.interrupt()):
+            time.sleep(min(left, 0.5) if self.interrupt else left)
 
     def sleep_between(self) -> None:
-        time.sleep(self.delay_sec * random.uniform(0.6, 1.4))
+        self._nap(self.delay_sec * random.uniform(0.6, 1.4))
 
     def maybe_long_pause(self, n: int) -> None:
         if self.pause_every and n and n % self.pause_every == 0:
             t = self.pause_sec * random.uniform(0.7, 1.3)
             log.info("long pause %.0fs after %d places", t, n)
-            time.sleep(t)
+            self._nap(t)
 
 
 def _blocked(page: Page) -> bool:
@@ -740,6 +751,17 @@ def _open_context(pw, launch_kwargs: dict):
 TOP_KEYWORDS = 25
 
 
+def _reopen(rl: Relauncher, where: str):
+    """W220: a browser closed for a pause comes back; a failed launch takes the normal crash path."""
+    try:
+        return rl.open()
+    except Exception as e:                                        # noqa: BLE001
+        log.warning("could not reopen the %s (%s) — taking the crash path", where, _first_line(e))
+        if not rl.recover(where):
+            raise
+        return rl.current
+
+
 def keyword_bands(queries: list[str], size: int = TOP_KEYWORDS) -> list[list[str]]:
     qs = [q for q in queries if q] or [""]
     return [qs[i:i + size] for i in range(0, len(qs), size)]
@@ -827,7 +849,8 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                    collect_until: float | None, collect_target: int | None,
                    stop_ev: threading.Event, pause_ev: threading.Event, result: dict,
                    geo: "GeoHit | None" = None, profile_slot: int = 1, grid_run=None,
-                   profile_dir: Path | None = None) -> None:
+                   profile_dir: Path | None = None,
+                   is_paused: Callable[[], bool] | None = None) -> None:
     """COLLECTOR thread (W26): the tile × keyword loop, persisting every tile's cards to
     `job_links` + a stub `places` row the moment they are seen, so the opener (and, through
     it, the CRM) can start on them while the next tile is still loading.
@@ -865,9 +888,32 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
             emit("cap_reached", {"count": max_places, "limit": max_places, "skipped_keywords": skipped_kw})
         return True
 
+    is_paused = is_paused or (lambda: False)
+
     def pause_gate() -> None:
-        while pause_ev.is_set() and not stop_ev.is_set():
+        """Wait while the opener waits (run window) or the machine is paused. W220: paused = this tab's
+        Chrome is closed meanwhile and opened again after. Callers check `stop_ev` right after."""
+        nonlocal ctx, page, collect_until
+        t0 = time.monotonic()
+        closed = False
+        while not stop_ev.is_set():
+            if is_paused():
+                if not closed:
+                    rl.close()
+                    closed = True
+            elif not pause_ev.is_set():
+                break
             time.sleep(1.0)
+        if not closed or stop_ev.is_set():
+            return
+        if collect_until is not None:                             # paused time is not search time
+            collect_until += time.monotonic() - t0
+        ctx, page = _reopen(rl, "search tab after a pause")
+
+    def tile_progress(n: int) -> None:
+        if is_paused():
+            raise _PauseNow()
+        emit("links", {"count": len(merged) + n, "tile": s_i, "tiles": len(steps)})
 
     try:
         with sync_playwright() as pw:
@@ -1039,6 +1085,8 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                             ctx, page = rl.current
                         emit("browser_recycled", {"where": "collector", "count": tiles_run - 1})
                     pause_gate()
+                    if stop_ev.is_set():
+                        break
                     want = 10**6 if (tiling or unlimited or (center and radius_km)) else min(max_places, budget_left())
                     # Retry this tile through the relauncher until it reads or the relaunch
                     # cap is spent. Everything already persisted survives a crash.
@@ -1054,12 +1102,14 @@ def _collect_links(*, store_path: Path, job_id: int, queries: list[str], locatio
                                       wait_until="domcontentloaded", timeout=60000)
                             _accept_consent(page)
                             time.sleep(random.uniform(2, 4))
-                            cards = collect_place_links(
-                                page, want,
-                                on_progress=lambda n: emit("links", {"count": len(merged) + n,
-                                                                     "tile": s_i, "tiles": len(steps)}))
+                            cards = collect_place_links(page, want, on_progress=tile_progress)
                             crashes.ok()
                             break
+                        except _PauseNow:                         # W220: paused mid-tile
+                            pause_gate()
+                            if stop_ev.is_set():
+                                break
+                            continue                              # this tile again, from the top
                         except PWError as e:
                             if is_page_crashed(e):
                                 # W180: the renderer died, not the browser — replace the tab and
@@ -1231,7 +1281,8 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                collect_until: float | None = None,
                collect_target: int | None = None,
                preset_links: list[FeedCard] | None = None,
-               profile_slot: int = 1) -> int:
+               profile_slot: int = 1,
+               is_paused: Callable[[], bool] | None = None) -> int:
     """Scrape up to `max_places` (0 = unlimited) for (query, location) into `store`. Returns count saved.
 
     W26 — two Chrome tabs side by side. A COLLECTOR thread runs the tile/keyword loop and
@@ -1247,12 +1298,16 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
     quit. `collect_until` / `collect_target` cap the COLLECTOR only — the opener keeps
     opening until the deadline. `wait_if_paused` is called between places and may block
     (run-time window); the collector waits with it. `preset_links` = open exactly these
-    (a capped run's leftovers) — no search, no centre lookup, no tiling, no collector."""
+    (a capped run's leftovers) — no search, no centre lookup, no tiling, no collector.
+    `is_paused` (W220, thread-safe: asked by both tabs) = this machine is paused: both Chrome windows
+    close at once, `wait_if_paused` blocks, and both open again where they were."""
     headless = settings.headless if headless is None else headless
     country = country or settings.default_country
     emit_direct = on_event or (lambda kind, data: None)
     should_stop = should_stop or (lambda: False)
     wait_if_paused = wait_if_paused or (lambda: None)
+    is_paused = is_paused or (lambda: False)
+    pacing.interrupt = is_paused
     unlimited = max_places <= 0
     limit = 10**9 if unlimited else max_places
     queries = [q.strip() for q in (query or "").split(",") if q.strip()] or [(query or "").strip()]
@@ -1303,7 +1358,7 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                     country=country, emit=lambda k, d: events.put((k, d)), radius_km=radius_km,
                     center=center, known_keys=known_keys, collect_until=collect_until,
                     collect_target=collect_target, stop_ev=stop_ev, pause_ev=pause_ev, result=cresult,
-                    geo=geo, profile_slot=profile_slot)
+                    geo=geo, profile_slot=profile_slot, is_paused=is_paused)
             finally:
                 collector_done.set()
         collector = threading.Thread(target=_run_collector, name=f"maps-collect-{job_id}", daemon=True)
@@ -1323,9 +1378,25 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                 # Places whose panel this job has ALREADY read (an earlier area / run) — a
                 # second visit is reported as `dup`. Stubs are not "known" in that sense.
                 known = store.detailed_place_keys(job_id)
+
+                def hold() -> None:
+                    """W220: paused = close this window, wait, open it again (unless stopped)."""
+                    nonlocal ctx, page
+                    if not is_paused():
+                        return
+                    rl.close()
+                    pause_ev.set()
+                    try:
+                        wait_if_paused()
+                    finally:
+                        pause_ev.clear()
+                    if not should_stop():
+                        ctx, page = _reopen(rl, "places tab after a pause")
+
                 nav_failures = 0          # W103: skipped places in a row; reset by every place that opens
                 while True:
                     drain()
+                    hold()
                     if should_stop():
                         stop_ev.set()
                         emit_direct("abort", {"reason": "stopped by user"})
@@ -1339,6 +1410,8 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                         wait_if_paused()
                     finally:
                         pause_ev.clear()
+                    if rl.ctx is None or is_paused():
+                        continue                                  # W220: pressed in between — hold() at the top
                     link = store.next_pending_link(job_id)
                     if link is None:
                         if collector_done.is_set():
@@ -1350,6 +1423,9 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                         continue
                     card = _card_from_link(link)
                     href = card.href
+                    pacing.sleep_between()
+                    if is_paused():
+                        continue                                  # W220: not marked opened — taken again after
                     opened += 1
                     # Opened = attempted. A timeout or a far-away skip still counts: "pending"
                     # means never looked at, so a capped run's leftovers are exactly the rest.
@@ -1367,7 +1443,6 @@ def run_scrape(store: Store, job_id: int, query: str, location: str | None, max_
                             ctx, page = rl.current
                         emit_direct("browser_recycled", {"where": "opener", "count": opened - 1})
                     _set_active(1)
-                    pacing.sleep_between()
                     place = None
                     nav_retried = False
                     crash_retried = False     # W180: one retry of this place on a fresh page

@@ -42,6 +42,7 @@ import time
 from collections import deque
 from typing import Any, Callable
 
+from webscraper import pause
 from webscraper.config import settings
 from webscraper.store import Store, now_iso
 
@@ -586,7 +587,10 @@ def parse_lane_pause(per_device: str | None, generic: str | None) -> frozenset[s
 
 
 def paused_lanes() -> frozenset[str]:
-    """W186: lane keys (`discovery` / `enrichment` / `whatsapp`) paused on this machine now."""
+    """W186: lane keys (`discovery` / `enrichment` / `whatsapp`) paused on this machine now.
+    W220: the on-disk machine pause (floating button / CRM, `pause.py`) pauses all three."""
+    if pause.locally_paused():
+        return frozenset(LANE_PAUSE_LABEL)
     return parse_lane_pause(_device_env("LANE_PAUSE"), os.getenv("LANE_PAUSE"))
 
 
@@ -610,7 +614,7 @@ def wait_while_paused(job_id: int, key: str, stopped: Callable[[], bool],
         return True
     label = LANE_PAUSE_LABEL.get(key, key)
     note(f"{label} lane paused on this machine (W186) — the job waits here and carries on when the "
-         "lane is resumed on the CRM Systems page")
+         "lane is resumed (floating button / CRM Systems page)")
     PAUSED_NOW.add((job_id, key))
     last = time.monotonic()
     try:
@@ -1338,14 +1342,17 @@ class EnrichmentLane(Lane):
                            + (" …" if len(batch) > 10 else ""))
             store.update_job(self.job_id, enrich_active=len(batch))
             try:
+                # W220: a pause cuts the batch too - the sites not crawled yet stay pending
                 asyncio.run(enrich_places(store, batch, conc, self.job.get("country"),
-                                          on_progress, self.stopped,
+                                          on_progress, lambda: self.stopped() or lane_paused(self.key),
                                           headless=None if hl is None else bool(hl)))
             finally:
                 store.update_job(self.job_id, enrich_active=0)
             still_pending = {r["place_key"] for r in
                              store.pending_enrichment(self.job_id, batch_n)}
-            if before & still_pending:
+            if before & still_pending and lane_paused(self.key):
+                pass                                              # W220: cut short by a pause, not stuck
+            elif before & still_pending:
                 stuck += 1
                 if stuck >= 3:
                     self.note(f"{len(before & still_pending)} leads keep coming back "
@@ -1367,6 +1374,8 @@ class EnrichmentLane(Lane):
             self.note(f"enriched {seen} businesses so far")
 
             if self.job.get("do_research"):
+                if not self._pause_wait():                        # W220
+                    return R_STOPPED
                 self._research(batch)
             if not self._slice_done(len(batch)):            # W135: round-robin across jobs
                 return R_STOPPED

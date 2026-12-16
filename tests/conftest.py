@@ -12,6 +12,16 @@ def _legacy_lane_rule_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_machine_pause(monkeypatch, tmp_path):
+    """W220: never read (or write) the real data/agent.paused of the machine the tests run on."""
+    from webscraper import pause
+    monkeypatch.setattr(pause, "PAUSE_FILE", tmp_path / "agent.paused")
+    monkeypatch.setattr(pause, "STATE_FILE", tmp_path / "agent.state.json")
+    monkeypatch.setattr(pause, "CACHE_SEC", -1.0)
+    monkeypatch.setattr(pause, "_last_seen", [None])
+
+
+@pytest.fixture(autouse=True)
 def _fresh_wa_pool(monkeypatch):
     """W200: every test gets its own WhatsApp browser pool; whatever it left open is closed after."""
     from webscraper import wa_verify
