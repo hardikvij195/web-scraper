@@ -1214,8 +1214,10 @@ def _cancelled_by_crm(store: Store, job_id: int) -> bool:
     return any(any(m in str(l["message"] or "").lower() for m in _CRM_STOP_MARKS) for l in logs)
 
 
-#: W220: when `_fail_unstarted` last saw this machine paused (monotonic; 0 = never).
-_UNSTARTED_HOLD = [0.0]
+#: W220: START_GRACE_SEC counts from here: the last time `_fail_unstarted` saw this machine paused, or the
+#: start of this process. A job resumed by a restart is hours old, so the Mac failed #23856 in the first
+#: minute after an update and restarted itself once more (2026-12-16 13:18).
+_UNSTARTED_HOLD = [time.monotonic()]
 
 
 def _fail_unstarted(cloud: "Cloud | CrmCloud", store: Store, kind: str, srv) -> None:
@@ -1237,7 +1239,7 @@ def _fail_unstarted(cloud: "Cloud | CrmCloud", store: Store, kind: str, srv) -> 
         _UNSTARTED_HOLD[0] = time.monotonic()
         return
     if _UNSTARTED_HOLD[0] and time.monotonic() - _UNSTARTED_HOLD[0] < START_GRACE_SEC:
-        return                                                    # just started again: a full grace first
+        return                                                    # just started (again): a full grace first
     now = datetime.now(timezone.utc)
     restart = False
     for r in rows:
